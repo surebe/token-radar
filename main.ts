@@ -47,14 +47,14 @@ function copyTree(from: string, to: string): void {
 function main(): number {
   try {
     const snapshot = parseSnapshot(readFileSync(snapshotPath(process.argv.slice(2)), 'utf8'));
-    const { board, data, fit } = buildRadar(snapshot);
+    const { board, data, fit, shuffleTests } = buildRadar(snapshot);
     if (data.issues.length > 0) {
       for (const issue of data.issues) console.error(`board: ${issue}`);
       return 1;
     }
     const out = process.env.MAKEFUN_OUTPUT_DIR ?? 'out';
     mkdirSync(out, { recursive: true });
-    writeFileSync(join(out, 'board.json'), boardJson(board));
+    writeFileSync(join(out, 'board.json'), boardJson(board, shuffleTests));
     writeFileSync(join(out, 'data.js'), dataScript(data));
     copyTree(join(HERE, 'dashboard'), join(out, 'dashboard'));
     // The refit records belong inside the dashboard: the page's own fit

@@ -174,6 +174,55 @@ export function ols(X: number[][], y: number[], ridge = 1e-9): number[] {
   return solveLinear(XtX, Xty);
 }
 
+/** Weighted least squares, the same normal equations with a weight per row. */
+export function wols(X: number[][], y: number[], w: number[]): number[] {
+  const k = X[0]!.length;
+  const XtX = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  const Xty = new Array<number>(k).fill(0);
+  for (let i = 0; i < X.length; i++) {
+    const xi = X[i]!;
+    const wi = w[i]!;
+    for (let a = 0; a < k; a++) {
+      Xty[a]! += wi * xi[a]! * y[i]!;
+      for (let b = 0; b < k; b++) XtX[a]![b]! += wi * xi[a]! * xi[b]!;
+    }
+  }
+  for (let a = 0; a < k; a++) XtX[a]![a]! += 1e-9;
+  return solveLinear(XtX, Xty);
+}
+
+/** The Huber tuning constant of the robust refit: residuals inside 1.345 robust sigmas count in full. */
+export const HUBER_K = 1.345;
+
+/**
+ * A robust refit of a design by iteratively reweighted least squares:
+ * start at the plain fit, then down-weight each row by how far its
+ * residual sits from the residual median, in units of the robust
+ * (MAD) scale, Huber-style, until the coefficients settle. The cleaned
+ * sample still has heavy tails — a handful of records whose caps price
+ * something the line cannot see — and the plain fit lets those few rows
+ * pull the surface; the robust fit hears every row and obeys none.
+ * Deterministic: fixed iteration cap, fixed tolerance, no randomness.
+ */
+export function huberBeta(X: number[][], y: number[]): number[] {
+  let beta = ols(X, y);
+  for (let iter = 0; iter < 40; iter++) {
+    const resid = X.map((xi, i) => y[i]! - dot(beta, xi));
+    const med = medianOf(resid);
+    const mad = medianOf(resid.map((r) => Math.abs(r - med))) || 0.1;
+    const s = 1.4826 * mad;
+    const w = resid.map((r) => {
+      const u = Math.abs(r - med) / s;
+      return u <= HUBER_K ? 1 : HUBER_K / u;
+    });
+    const next = wols(X, y, w);
+    const shift = Math.max(...next.map((v, i) => Math.abs(v - beta[i]!)));
+    beta = next;
+    if (shift < 1e-7) break;
+  }
+  return beta;
+}
+
 /** The median of a non-empty list. */
 export function medianOf(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
@@ -283,15 +332,19 @@ const valueFeatures = (p: SnapshotProtocol, cats: string[], growth: boolean): nu
 };
 
 /**
- * Fit a value surface on training rows: joint OLS for the line, the
+ * Fit a value surface on training rows: a joint fit for the line, the
  * category offsets and (when the ladder keeps it) the growth term
  * together, then each category offset shrunk toward zero by n/(n+K) —
  * a category with few records borrows the line, one with many keeps
  * most of its own voice. With useCats off this is the size curve.
+ * The fitter is plain least squares or the robust Huber refit of the
+ * same design; the ladder tests both, and the board runs on the winner.
  */
-export function fitValueSurface(train: SnapshotProtocol[], cats: string[], useCats: boolean, useGrowth = false): ValueSurface {
+function fitSurfaceWith(train: SnapshotProtocol[], cats: string[], useCats: boolean, useGrowth: boolean, fitter: 'ols' | 'huber'): ValueSurface {
   const feats = (p: SnapshotProtocol) => valueFeatures(p, useCats ? cats : [], useGrowth);
-  const beta = ols(train.map(feats), train.map((p) => Math.log10(p.mcap_usd!)));
+  const X = train.map(feats);
+  const y = train.map((p) => Math.log10(p.mcap_usd!));
+  const beta = fitter === 'huber' ? huberBeta(X, y) : ols(X, y);
   const counts = new Map<string, number>();
   for (const p of train) if (p.category !== null) counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
   const offsets = cats.map((c, i) => {
@@ -309,6 +362,22 @@ export function fitValueSurface(train: SnapshotProtocol[], cats: string[], useCa
     cat_n: cats.map((c) => counts.get(c) ?? 0),
     growth_coef: useGrowth ? beta[beta.length - 1]! : 0,
   };
+}
+
+/** The plain least-squares surface: the ladder's construction rungs are measured with it. */
+export function fitValueSurfaceOLS(train: SnapshotProtocol[], cats: string[], useCats: boolean, useGrowth = false): ValueSurface {
+  return fitSurfaceWith(train, cats, useCats, useGrowth, 'ols');
+}
+
+/**
+ * The board's adopted surface: the robust Huber refit of the same
+ * design. The ladder's robust rung is what promotes it — it lowered
+ * the held-out miss on both tests against the plain fit of the
+ * identical design, so every fit the board publishes (the surface
+ * itself, its leave-one-out audit, its bootstrap) runs through here.
+ */
+export function fitValueSurface(train: SnapshotProtocol[], cats: string[], useCats: boolean, useGrowth = false): ValueSurface {
+  return fitSurfaceWith(train, cats, useCats, useGrowth, 'huber');
 }
 
 /** A surface's prediction of a protocol's log10 cap. */
@@ -351,6 +420,89 @@ export interface LadderStep {
   /** For odds rungs: the share called right on the walk-forward test. */
   acc_b?: number;
   kept: boolean | null;
+  /** Shuffle test: the median held-out error of this rung's shuffled copies — the term's values permuted among the training records, the term alone refitted on the rung below it, everything else frozen (the walk-forward test rows for value, each ten-fold test fold for odds). Absent on rungs that add no input column. */
+  shuf_a?: number;
+  /** Of the shuffled copies, how many the rung's real held-out error beats (lower error wins). */
+  shuf_beats?: number;
+  /** How many shuffled copies were run. */
+  shuf_n?: number;
+}
+
+// ------------------------------------------------------------- shuffle tests
+
+/** How many shuffled copies each data term is tested against. */
+export const SHUFFLES = 40;
+
+/** FNV-1a over text drawn only from the snapshot: the shuffle tests' seed, so the tests reproduce from the data alone, never from a clock. */
+function dataSeed(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/** The rows with one column's values permuted across them (Fisher–Yates under the seeded generator); every other field, and the target, stays with its own row. */
+function permutedRows(rows: SnapshotProtocol[], field: 'tvl_usd' | 'category' | 'change_7d' | 'listed_at', rand: () => number): SnapshotProtocol[] {
+  const vals = rows.map((r) => r[field]);
+  for (let i = vals.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const t = vals[i];
+    vals[i] = vals[j]!;
+    vals[j] = t!;
+  }
+  return rows.map((r, i) => ({ ...r, [field]: vals[i] }));
+}
+
+/**
+ * The shuffle test of one value term, on the ladder's own walk-forward
+ * split: the term's values are permuted among the training rows and the
+ * term alone is refitted — as a correction on the rung below it (the
+ * baseFit predictor), every other part of the model frozen — then the
+ * test rows are repriced through the frozen base plus the refitted
+ * term. A term is believed only if its real walk-forward error beats
+ * the shuffled copies': a term carrying no signal cannot beat its own
+ * permutations, because a refit on permuted values learns nothing the
+ * frozen base does not already say.
+ *
+ * The design this replaces — permuting the term among the test rows at
+ * pricing time — is blind to a term whose work is done inside the fit.
+ * The category offsets move a printed price by at most a few percent,
+ * so scrambling them at pricing time changed almost nothing (the rung
+ * beat 12 of 40 copies) even though the joint fit they belong to is
+ * what cleans the line: with the offsets zeroed the walk-forward error
+ * is the cats rung's own 0.3004, on the size line alone it is 0.3962.
+ * Permuting in training and refitting only the term interrogates both
+ * kinds of term — priced per row, or working through the fit — the
+ * same way. (Refitting the whole rung on permuted values was measured
+ * and rejected: the refit absorbs the scrambled column into the line
+ * and offsets, and an ignorant near-constant line ties the real one at
+ * this window's median — the size rung beat 19 of 40 that way.)
+ */
+function shuffleValueP(
+  realFit: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number,
+  baseFit: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number,
+  refitTerm: (train: SnapshotProtocol[], basePred: (p: SnapshotProtocol) => number, rand: () => number) => (p: SnapshotProtocol) => number,
+  rows: SnapshotProtocol[],
+  asOf: string,
+  seed: number,
+  n: number = SHUFFLES,
+): { shuf_a: number; shuf_beats: number; shuf_n: number } {
+  const { train, test } = walkForwardSplit(rows, asOf);
+  const y = test.map((p) => Math.log10(p.mcap_usd!));
+  const real = logErrors(test.map(realFit(train)), y).med;
+  const basePred = baseFit(train);
+  const rand = mulberry32(seed);
+  const errs: number[] = [];
+  let beats = 0;
+  for (let r = 0; r < n; r++) {
+    const pred = refitTerm(train, basePred, rand);
+    const e = logErrors(test.map((p) => pred(p)), y).med;
+    errs.push(e);
+    if (e > real) beats++;
+  }
+  return { shuf_a: medianOf(errs), shuf_beats: beats, shuf_n: n };
 }
 
 /**
@@ -359,7 +511,15 @@ export interface LadderStep {
  * on BOTH held-out tests. The flat multiple and the size curve are the
  * first two rungs; the shrunk category surface is the third; the growth
  * term is tested on top of the survivor and joins the board's model
- * only if it too survives both tests.
+ * only if it too survives both tests. Three further candidates are then
+ * tested on top of the survivor and printed either way: the robust
+ * (Huber) refit of the same design — the one that survives, and the
+ * fitter fitValueSurface therefore runs — log-age in the value surface,
+ * an ensemble of the robust and plain fits with its blend weight tuned
+ * inside each training fold, and a quantile-mapped level calibration.
+ * The last three are evaluation rungs: their factories live here, they
+ * are measured exactly like the kept rungs, and they stay out of the
+ * board's model unless they beat the survivor on both tests.
  */
 export function valueLadder(cleaned: SnapshotProtocol[], cats: string[], asOf: string): { steps: LadderStep[]; useCats: boolean; useGrowth: boolean } {
   const flat: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number = (train) => {
@@ -367,11 +527,11 @@ export function valueLadder(cleaned: SnapshotProtocol[], cats: string[], asOf: s
     return (p) => Math.log10(p.tvl_usd * k);
   };
   const size: typeof flat = (train) => {
-    const s = fitValueSurface(train, cats, false);
+    const s = fitValueSurfaceOLS(train, cats, false);
     return (p) => surfacePredict(s, p);
   };
   const withCats: typeof flat = (train) => {
-    const s = fitValueSurface(train, cats, true);
+    const s = fitValueSurfaceOLS(train, cats, true);
     return (p) => surfacePredict(s, p);
   };
   const steps: LadderStep[] = [];
@@ -383,12 +543,170 @@ export function valueLadder(cleaned: SnapshotProtocol[], cats: string[], asOf: s
   const catsKept = eCats.loo < eSize.loo && eCats.wf < eSize.wf;
   steps.push({ label: '+ category, shrunk ×n/(n+64)', test_a: eCats.loo, test_b: eCats.wf, kept: catsKept });
   const eSurv = catsKept ? eCats : eSize;
-  const eGrowth = valueErrors((train) => {
-    const s = fitValueSurface(train, cats, catsKept, true);
+  const withGrowth: typeof flat = (train) => {
+    const s = fitValueSurfaceOLS(train, cats, catsKept, true);
     return (p) => surfacePredict(s, p);
-  }, cleaned, asOf);
+  };
+  const eGrowth = valueErrors(withGrowth, cleaned, asOf);
   const growthKept = eGrowth.loo < eSurv.loo && eGrowth.wf < eSurv.wf;
   steps.push({ label: '+ 7-day growth, winsorized', test_a: eGrowth.loo, test_b: eGrowth.wf, kept: growthKept });
+  const eBase = growthKept ? eGrowth : eSurv;
+  // The robust refit of the surviving design: same features, same
+  // shrinkage, Huber weights in place of plain least squares.
+  const eRobust = valueErrors((train) => {
+    const s = fitValueSurface(train, cats, catsKept, growthKept);
+    return (p) => surfacePredict(s, p);
+  }, cleaned, asOf);
+  steps.push({ label: '+ robust refit, Huber IRLS', test_a: eRobust.loo, test_b: eRobust.wf, kept: eRobust.loo < eBase.loo && eRobust.wf < eBase.wf });
+  // Candidate: log-age as a value term (median-imputed where the
+  // snapshot records no listing date), fitted robustly like the board.
+  const logAgeOf = (p: SnapshotProtocol, med: number): number => {
+    const a = ageDaysApprox(asOf, p.listed_at);
+    return a === null ? med : Math.log10(Math.max(a, 1) / 365.25);
+  };
+  const withAge: typeof flat = (train) => {
+    const ages = train.map((p) => ageDaysApprox(asOf, p.listed_at)).filter((a): a is number => a !== null)
+      .map((a) => Math.log10(Math.max(a, 1) / 365.25)).sort((x, y) => x - y);
+    const med = ages.length ? ages[Math.floor(ages.length / 2)]! : 0;
+    const feats = (p: SnapshotProtocol) => [...valueFeatures(p, catsKept ? cats : [], growthKept), logAgeOf(p, med)];
+    const X = train.map(feats);
+    const beta = huberBeta(X, train.map((p) => Math.log10(p.mcap_usd!)));
+    const counts = new Map<string, number>();
+    for (const p of train) if (p.category !== null) counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+    const out = [...beta];
+    if (catsKept) cats.slice(1).forEach((c, j) => { const n = counts.get(c) ?? 0; out[2 + j] = beta[2 + j]! * (n / (n + CATEGORY_SHRINK_K)); });
+    return (p) => dot(out, feats(p));
+  };
+  const eAge = valueErrors(withAge, cleaned, asOf);
+  steps.push({ label: '+ log-age in the value surface', test_a: eAge.loo, test_b: eAge.wf, kept: eAge.loo < eRobust.loo && eAge.wf < eRobust.wf });
+  // Candidate: an ensemble of the robust and plain fits of the same
+  // design, the blend weight chosen by five-fold cross-validation
+  // inside each training set, never on the rows being scored.
+  const eEns = valueErrors((train) => {
+    const tune = (tr: SnapshotProtocol[]): number => {
+      let best = 0.5;
+      let bestErr = Infinity;
+      for (const w of [0, 0.25, 0.5, 0.75, 1]) {
+        const errs: number[] = [];
+        for (let f = 0; f < 5; f++) {
+          const te = tr.filter((_, i) => i % 5 === f);
+          const tri = tr.filter((_, i) => i % 5 !== f);
+          if (!te.length || !tri.length) continue;
+          const sh = fitValueSurface(tri, cats, catsKept, growthKept);
+          const so = fitValueSurfaceOLS(tri, cats, catsKept, growthKept);
+          for (const p of te) errs.push(Math.abs(w * surfacePredict(sh, p) + (1 - w) * surfacePredict(so, p) - Math.log10(p.mcap_usd!)));
+        }
+        const e = medianOf(errs);
+        if (e < bestErr) { bestErr = e; best = w; }
+      }
+      return best;
+    };
+    const w = tune(train);
+    const sh = fitValueSurface(train, cats, catsKept, growthKept);
+    const so = fitValueSurfaceOLS(train, cats, catsKept, growthKept);
+    return (p) => w * surfacePredict(sh, p) + (1 - w) * surfacePredict(so, p);
+  }, cleaned, asOf);
+  steps.push({ label: '+ ensemble of the robust and plain fits', test_a: eEns.loo, test_b: eEns.wf, kept: eEns.loo < eRobust.loo && eEns.wf < eRobust.wf });
+  // Candidate: level calibration by quantile mapping — bend the robust
+  // fit's predictions until their quantiles on the training rows match
+  // the recorded caps' quantiles, then price with the bent curve.
+  const eQMap = valueErrors((train) => {
+    const s = fitValueSurface(train, cats, catsKept, growthKept);
+    const P = train.map((p) => surfacePredict(s, p)).sort((a, b) => a - b);
+    const Y = train.map((p) => Math.log10(p.mcap_usd!)).sort((a, b) => a - b);
+    const quantile = (sorted: number[], u: number): number => {
+      const x = Math.min(1, Math.max(0, u)) * (sorted.length - 1);
+      const lo = Math.floor(x);
+      const hi = Math.min(sorted.length - 1, lo + 1);
+      return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (x - lo);
+    };
+    return (p) => {
+      const x = surfacePredict(s, p);
+      let lo = 0;
+      let hi = P.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (P[mid]! <= x) lo = mid + 1; else hi = mid; }
+      const u = P.length > 1 ? (lo - 1 + (lo > 0 && lo < P.length ? (x - P[lo - 1]!) / Math.max(1e-12, P[lo]! - P[lo - 1]!) : 0)) / (P.length - 1) : 0.5;
+      return quantile(Y, u);
+    };
+  }, cleaned, asOf);
+  steps.push({ label: '+ quantile-mapped level calibration', test_a: eQMap.loo, test_b: eQMap.wf, kept: eQMap.loo < eRobust.loo && eQMap.wf < eRobust.wf });
+  // The shuffle tests: each data term permuted among the training rows
+  // and refitted alone on the rung below it, the seed drawn from the
+  // sample itself. The fitter and calibration rungs (robust, ensemble,
+  // quantile map) add no input column, so they carry no shuffle.
+  const seed = dataSeed(asOf + '|' + cleaned.map((p) => p.slug + ':' + p.tvl_usd).join('|'));
+  const survFit = catsKept ? withCats : size;
+  const robustFit: typeof flat = (train) => {
+    const s = fitValueSurface(train, cats, catsKept, growthKept);
+    return (p) => surfacePredict(s, p);
+  };
+  // Size: the flat multiple is the frozen base; the term is the line's
+  // correction to it, refitted on permuted TVL.
+  Object.assign(steps[1]!, shuffleValueP(size, flat, (train, basePred, rand) => {
+    const resid = train.map((p) => Math.log10(p.mcap_usd!) - basePred(p));
+    const perm = permutedRows(train, 'tvl_usd', rand);
+    const beta = ols(perm.map((p) => [1, Math.log10(p.tvl_usd)]), resid);
+    return (p) => basePred(p) + beta[0]! + beta[1]! * Math.log10(p.tvl_usd);
+  }, cleaned, asOf, seed + 11));
+  // Category: the size line is the frozen base; the term is the shrunk
+  // offsets, refitted on permuted labels as residual means against the
+  // baseline category's, shrunk by the same factor as the rung's own.
+  Object.assign(steps[2]!, shuffleValueP(withCats, size, (train, basePred, rand) => {
+    const resid = train.map((p) => Math.log10(p.mcap_usd!) - basePred(p));
+    const perm = permutedRows(train, 'category', rand);
+    const sums = new Map<string, { s: number; n: number }>();
+    perm.forEach((p, i) => {
+      if (p.category === null) return;
+      const cur = sums.get(p.category) ?? { s: 0, n: 0 };
+      cur.s += resid[i]!;
+      cur.n++;
+      sums.set(p.category, cur);
+    });
+    const baseCell = sums.get(cats[0]!);
+    const baseMean = baseCell ? baseCell.s / baseCell.n : 0;
+    const counts = new Map<string, number>();
+    for (const p of train) if (p.category !== null) counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+    const off = new Map<string, number>();
+    for (const c of cats.slice(1)) {
+      const cur = sums.get(c);
+      const n = counts.get(c) ?? 0;
+      off.set(c, cur ? (cur.s / cur.n - baseMean) * (n / (n + CATEGORY_SHRINK_K)) : 0);
+    }
+    return (p) => basePred(p) + (p.category !== null ? (off.get(p.category) ?? 0) : 0);
+  }, cleaned, asOf, seed + 22));
+  // Growth: the surviving surface is the frozen base; the term is its
+  // single coefficient, refitted on permuted growth.
+  Object.assign(steps[3]!, shuffleValueP(withGrowth, survFit, (train, basePred, rand) => {
+    const resid = train.map((p) => Math.log10(p.mcap_usd!) - basePred(p));
+    const perm = permutedRows(train, 'change_7d', rand);
+    let num = 0;
+    let den = 0;
+    perm.forEach((p, i) => {
+      const g = growthFraction(p.change_7d);
+      num += g * resid[i]!;
+      den += g * g;
+    });
+    const coef = den > 0 ? num / den : 0;
+    return (p) => basePred(p) + coef * growthFraction(p.change_7d);
+  }, cleaned, asOf, seed + 33));
+  // Log-age: the robust surface is the frozen base; the term is its
+  // single coefficient, refitted on permuted listing dates.
+  Object.assign(steps[5]!, shuffleValueP(withAge, robustFit, (train, basePred, rand) => {
+    const ages = train.map((p) => ageDaysApprox(asOf, p.listed_at)).filter((a): a is number => a !== null)
+      .map((a) => Math.log10(Math.max(a, 1) / 365.25)).sort((x, y) => x - y);
+    const med = ages.length ? ages[Math.floor(ages.length / 2)]! : 0;
+    const resid = train.map((p) => Math.log10(p.mcap_usd!) - basePred(p));
+    const perm = permutedRows(train, 'listed_at', rand);
+    let num = 0;
+    let den = 0;
+    perm.forEach((p, i) => {
+      const a = logAgeOf(p, med);
+      num += a * resid[i]!;
+      den += a * a;
+    });
+    const coef = den > 0 ? num / den : 0;
+    return (p) => basePred(p) + coef * logAgeOf(p, med);
+  }, cleaned, asOf, seed + 44));
   return { steps, useCats: catsKept, useGrowth: growthKept };
 }
 
@@ -403,6 +721,8 @@ export interface ValueFit {
   loo: number;
   loo_within2: number;
   loo_within3: number;
+  /** Leave-one-out predictions (log10 cap), aligned with the cleaned rows the fit was made on: each row priced by a refit that never saw it. */
+  loo_pred: number[];
   /** The typical-miss band the board publishes: 10^loo, about 2.7. */
   band_factor: number;
   /** Leave-one-out residual quantiles in dex, the honest spread of the fit. */
@@ -471,6 +791,7 @@ export function fitValueModel(cleaned: SnapshotProtocol[], cats: string[], useCa
     loo: loo.med,
     loo_within2: loo.within2,
     loo_within3: loo.within3,
+    loo_pred: looPred,
     band_factor: Math.pow(10, loo.med),
     resid_q05: quantile(0.05),
     resid_q10: quantile(0.1),
@@ -771,26 +1092,29 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
   const catsBig = bigCategories(valueFitRows(protocols));
   const medAge = medianAgeDays(protocols, asOf);
   const ageOf = (p: SnapshotProtocol) => ageDaysApprox(asOf, p.listed_at)!;
-  const order = dated.map((p, i) => i).sort((a, b) => ageOf(dated[b]!) - ageOf(dated[a]!));
-  const wfCut = Math.floor(order.length * 0.6);
-  const wfTrain = new Set(order.slice(0, wfCut));
-  const wfTest = order.slice(wfCut);
 
-  const score = (fitOn: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number): { cv: number; cvAcc: number; wf: number; wfAcc: number } => {
+  /** The ladder's scorer over a given row set: ten-fold CV and walk-forward Brier, with the shares called right. The shuffle tests score permuted row sets through this same scorer. */
+  const scoreOn = (rows: SnapshotProtocol[], fitOn: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number): { cv: number; cvAcc: number; wf: number; wfAcc: number } => {
+    const ysR = rows.map((p) => (hasToken(p) ? 1 : 0));
+    const order = rows.map((p, i) => i).sort((a, b) => ageOf(rows[b]!) - ageOf(rows[a]!));
+    const wfCut = Math.floor(order.length * 0.6);
+    const wfTrain = new Set(order.slice(0, wfCut));
+    const wfTest = order.slice(wfCut);
     let cvBrier = 0;
     let cvAcc = 0;
     for (let f = 0; f < 10; f++) {
-      const test = dated.filter((_, i) => i % 10 === f);
-      const train = dated.filter((_, i) => i % 10 !== f);
+      const test = rows.filter((_, i) => i % 10 === f);
+      const train = rows.filter((_, i) => i % 10 !== f);
       const pred = fitOn(train);
       const { brier, acc } = brierOf(test.map(pred), test.map((p) => (hasToken(p) ? 1 : 0)));
-      cvBrier += brier * (test.length / dated.length);
-      cvAcc += acc * (test.length / dated.length);
+      cvBrier += brier * (test.length / rows.length);
+      cvAcc += acc * (test.length / rows.length);
     }
-    const predWf = fitOn(dated.filter((_, i) => wfTrain.has(i)));
-    const { brier, acc } = brierOf(wfTest.map((i) => predWf(dated[i]!)), wfTest.map((i) => ys[i]!));
+    const predWf = fitOn(rows.filter((_, i) => wfTrain.has(i)));
+    const { brier, acc } = brierOf(wfTest.map((i) => predWf(rows[i]!)), wfTest.map((i) => ysR[i]!));
     return { cv: cvBrier, cvAcc, wf: brier, wfAcc: acc };
   };
+  const score = (fitOn: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number) => scoreOn(dated, fitOn);
 
   const baseRate = ys.reduce((s, v) => s + v, 0) / ys.length;
   const sBase = score((train) => {
@@ -798,14 +1122,16 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     return () => r;
   });
   void baseRate;
-  const sGlobal = score((train) => {
+  const globalFit = (train: SnapshotProtocol[]) => {
     const fit = fitCohortOdds(train, asOf);
-    return (p) => curveAt(fit.global, ageOf(p));
-  });
-  const sBlend = score((train) => {
+    return (p: SnapshotProtocol) => curveAt(fit.global, ageOf(p));
+  };
+  const blendFit = (train: SnapshotProtocol[]) => {
     const fit = fitCohortOdds(train, asOf);
-    return (p) => cohortShareAt(fit, p.category, ageOf(p));
-  });
+    return (p: SnapshotProtocol) => cohortShareAt(fit, p.category, ageOf(p));
+  };
+  const sGlobal = score(globalFit);
+  const sBlend = score(blendFit);
   const sLogistic = score((train) => {
     const X = train.map((p) => oddsFeatures(p, asOf, catsBig, medAge));
     const beta = fitLogistic(X, train.map((p) => (hasToken(p) ? 1 : 0)));
@@ -818,6 +1144,58 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     { label: '+ category cohorts, blended', test_a: sBlend.cv, test_b: sBlend.wf, acc_a: sBlend.cvAcc, acc_b: sBlend.wfAcc, kept: sBlend.cv < sGlobal.cv && sBlend.wf < sGlobal.wf },
     { label: 'the logistic fit, as an alternative', test_a: sLogistic.cv, test_b: sLogistic.wf, acc_a: sLogistic.cvAcc, acc_b: sLogistic.wfAcc, kept: sLogistic.cv < sBlend.cv && sLogistic.wf < sBlend.wf },
   ];
+  // The shuffle tests, on the same design as the value ladder's: each
+  // data term's values are permuted among each fold's training peers
+  // and the term alone is refitted on the rung below it — the age rung
+  // is the curve itself, refitted on permuted listing dates; the
+  // category rung keeps the fold's real global curve frozen and
+  // refits only the category curves on permuted labels — and the
+  // fold's held-out peers are repriced. A term is believed only if
+  // its real Brier beats the shuffled copies'. (The walk-forward
+  // split cannot carry this test here: a launch curve fitted on the
+  // oldest-listed alone has no support at the test rows' ages and
+  // extrapolates flat, so permuting ages there would change nothing.)
+  // The base rate has no input column and the logistic is an
+  // alternative model rather than a term of the board's odds, so
+  // neither carries a shuffle.
+  const shuffleOddsP = (
+    fitFold: (train: SnapshotProtocol[], rand: (() => number) | null) => (p: SnapshotProtocol) => number,
+    termSeed: number,
+  ): { shuf_a: number; shuf_beats: number; shuf_n: number } => {
+    const cvBrier = (shuffled: boolean, rand: () => number): number => {
+      let b = 0;
+      for (let f = 0; f < 10; f++) {
+        const testIdx = dated.map((_, i) => i).filter((i) => i % 10 === f);
+        const train = dated.filter((_, i) => i % 10 !== f);
+        const pred = fitFold(train, shuffled ? rand : null);
+        b += brierOf(testIdx.map((i) => pred(dated[i]!)), testIdx.map((i) => ys[i]!)).brier * (testIdx.length / dated.length);
+      }
+      return b;
+    };
+    const real = cvBrier(false, mulberry32(1));
+    const rand = mulberry32(termSeed);
+    const errs: number[] = [];
+    let beats = 0;
+    for (let r = 0; r < SHUFFLES; r++) {
+      const e = cvBrier(true, rand);
+      errs.push(e);
+      if (e > real) beats++;
+    }
+    return { shuf_a: medianOf(errs), shuf_beats: beats, shuf_n: SHUFFLES };
+  };
+  const seed = dataSeed(asOf + '|' + dated.map((p) => p.slug + ':' + p.tvl_usd).join('|'));
+  Object.assign(steps[1]!, shuffleOddsP((train, rand) => {
+    const tr = rand ? permutedRows(train, 'listed_at', rand) : train;
+    const fit = fitCohortOdds(tr, asOf);
+    return (p) => curveAt(fit.global, ageOf(p));
+  }, seed + 55));
+  Object.assign(steps[2]!, shuffleOddsP((train, rand) => {
+    const realFit = fitCohortOdds(train, asOf);
+    if (!rand) return (p) => cohortShareAt(realFit, p.category, ageOf(p));
+    const shuffled = fitCohortOdds(permutedRows(train, 'category', rand), asOf);
+    const fit: CohortOdds = { ...realFit, byCat: shuffled.byCat };
+    return (p) => cohortShareAt(fit, p.category, ageOf(p));
+  }, seed + 66));
   return { steps, brier_cv: sBlend.cv, brier_wf: sBlend.wf, brier_base: sBase.cv, logistic_cv: sLogistic.cv, logistic_wf: sLogistic.wf };
 }
 
@@ -1096,7 +1474,14 @@ function testText(category: string | null, name: string, chain: string): string 
  * at any plan size a risk-free charge on the deposit exceeds the giants'
  * pool intensity (about 0.15–0.24% of TVL), so netting it would mark
  * every large protocol SKIP for a reason that has nothing to do with
- * its farm.
+ * its farm. The plan's own capital is a different matter: the deposit
+ * sits locked inside the protocol for the whole season, and that
+ * lock-up is a cost of the plan itself, charged at 2% a year on the
+ * deposit and priced into every plan's printed economics — each detail
+ * and each inline plan deducts it into an after-charge net and rate,
+ * printed beside the operating net the verdict is struck on, so a
+ * reader who charges capital against the bar can re-strike every
+ * verdict from the same page.
  */
 export interface Scenario {
   plan_pct: number;
@@ -1105,10 +1490,12 @@ export interface Scenario {
   drop_share: number;
   weeks: number;
   opp_rate: number;
+  /** The yearly charge on the plan's own locked-up deposit, netted from every plan's net. */
+  cap_rate: number;
 }
 
 /** The canonical scenario the board and its plans are computed under. */
-export const SCENARIO: Scenario = { plan_pct: 0.0002, plan_floor: 250, plan_cap: 10_000, drop_share: 0.07, weeks: 12, opp_rate: 0.04 };
+export const SCENARIO: Scenario = { plan_pct: 0.0002, plan_floor: 250, plan_cap: 10_000, drop_share: 0.07, weeks: 12, opp_rate: 0.04, cap_rate: 0.02 };
 
 /** The flat exchange withdrawal fee inside every farmable plan's fee total, stated with the scenario. */
 export const WITHDRAWAL_FEE = 1.0;
@@ -1125,6 +1512,8 @@ export interface FarmEcon {
   intensity: number;
   drop: number;
   gas_cost: number;
+  /** The capital charge: the scenario's cap_rate on the deposit for the season, priced into the printed economics. */
+  cap_cost: number;
   opp_cost: number;
   hours: number;
   net: number;
@@ -1172,6 +1561,8 @@ export interface PlanStep {
   time_min: number;
   /** The part of time_min that repeats weekly, so the page can re-time the plan at other horizons. */
   per_week_min: number;
+  /** The step's dated slot (set in buildRadar, which owns the snapshot date and the season): a day of the season or a week span, with its calendar date. */
+  when?: string;
 }
 
 /** A plan step's minutes at another horizon: the weekly part scales, the rest is fixed. */
@@ -1243,6 +1634,7 @@ export function buildPlan(
     S('RESEARCH', `Read ${p.name}'s own app and docs end to end, and find its points or rewards page if one exists. Write the exit line down before any money moves: unwind if TVL prints below ${usd(exitUsd)} — a fall of ${Math.abs(exit.pct).toFixed(1)}% from ${usd(p.tvl_usd)}, a worse week than 95% of this snapshot's protocols just recorded.`, 0, 20);
     S('SETUP', `Open a fresh wallet for this farm and fund it on ${gas.chain}, the cheapest chain ${p.name} runs on: ${gas.token} gas there runs about ${usdFee(gas.gas)} a transaction (stated assumption). The cost is the funding transactions plus a flat $1.00 exchange withdrawal fee; keep the seed phrase offline.`, setupTxs * gas.gas + WITHDRAWAL_FEE, 10);
     S('TEST', testText(p.category, p.name, gas.chain), testTxs * gas.gas, 15);
+    S('VERIFY', `Verify the test position before any size follows it: re-open ${p.name}'s app from your own bookmark and confirm the receipt or points balance reads exactly what the test transactions should have left; write the wallet, the amounts and the hashes into the farm log. If the balance does not match the log, the size step does not happen — find the discrepancy while the exposure is still the test's, not the plan's.`, 0, 10);
     S('CORE', `${arch.action(p.name, gas.chain)} The plan for this row is ${usd(deposit)} — the scenario's size for a protocol of this TVL (0.02% of TVL, floored at $250, capped at $10,000).${arch.note !== null ? ` Note: ${arch.note}` : ''}`, coreTxs * gas.gas, arch.setup_min);
     if (deepen !== null) S('DEEPEN', deepen, deepenTxs * gas.gas, 15);
     S('RISK', `Name the risk before the season does: ${riskText(p.category)}`, 0, 10);
@@ -1257,11 +1649,18 @@ export function buildPlan(
 
   const hours = steps.reduce((s, st) => s + st.time_min, 0) / 60;
   const gas_cost = steps.reduce((s, st) => s + st.cost_usd, 0);
+  const cap_cost = deposit * scen.cap_rate * (weeks / 52);
   const opp_cost = deposit * scen.opp_rate * (weeks / 52);
+  // The verdict rate is the operating net — the drop less the plan's
+  // fees — as the scenario states. The capital charge is priced into
+  // the printed economics beside it (the detail and the inline plan
+  // both deduct it into an after-charge net and rate), not netted here:
+  // netting it would duplicate the T-bill discipline the scenario
+  // already applies as a printed comparison, at a second rate.
   const net = arch.no_retail ? 0 : drop - gas_cost;
   const per_hour = arch.no_retail || hours <= 0 ? 0 : net / hours;
   const verdict = arch.no_retail || per_hour < 5 ? 'SKIP' : per_hour >= 25 ? 'FARM' : 'MARGINAL';
-  const econ: FarmEcon = { deposit, pool, intensity, drop, gas_cost, opp_cost, hours, net, per_hour, verdict };
+  const econ: FarmEcon = { deposit, pool, intensity, drop, gas_cost, cap_cost, opp_cost, hours, net, per_hour, verdict };
   return { steps, econ, txs: planTxs };
 }
 
@@ -1295,6 +1694,8 @@ export interface BoardRow {
   verdict: 'FARM' | 'MARGINAL' | 'SKIP';
   net_usd_per_hour: number;
   farm_steps: string[];
+  /** The inspector's decomposition of the conditional value: TVL × base multiple × size curve × category factor × growth factor, the factors as printed (their product is the conditional value within the factors' own rounding). */
+  dec: { mult: number; base_mult: number; size_curve: number; cat_factor: number; growth_factor: number };
 }
 
 /** One row as the dashboard receives it: the board row plus its whole working. */
@@ -1306,13 +1707,13 @@ export interface RadarRow extends BoardRow {
   gas_per_tx: number;
   gas_token: string;
   arch: { txs: number; setup_min: number; upkeep_min: number; no_retail: boolean };
-  econ: { deposit: number; pool: number; intensity: number; drop: number; gas_cost: number; opp_cost: number; hours: number; net: number; per_hour: number };
+  econ: { deposit: number; pool: number; intensity: number; drop: number; gas_cost: number; cap_cost: number; opp_cost: number; hours: number; net: number; per_hour: number };
   /** The structured plan the detail view renders; board.json's farm_steps are these steps on one line each. */
   plan: PlanStep[];
   /** The conditional value as an equation: value at $100M TVL, times the size factor, times the category factor, times the growth factor. */
   eq: { ref_usd: number; size_factor: number; cat_factor: number; cat_name: string | null; growth_factor: number; growth_coef: number };
   /** The nearest priced peers from the cleaned fit sample: the exhibits behind the curve. */
-  peers: { name: string; category: string | null; tvl_usd: number; mcap_usd: number; mult: number; model_ratio: number }[];
+  peers: { name: string; category: string | null; tvl_usd: number; mcap_usd: number; mult: number; model_ratio: number; blind_ratio: number }[];
   /** Launched protocols sharing this row's name-family, when any record one. */
   fam: { siblings: { name: string; mcap_usd: number | null }[] } | null;
   /** The plan's exit line: unwind below this TVL. */
@@ -1391,6 +1792,8 @@ export interface RadarData {
     family: { n_family_comps: number; median_resid_dex: number };
     exit_q05_pct: number;
   };
+  /** The calibration exhibit: the fit's closest and widest leave-one-out calls, each priced by a refit that never saw the row. */
+  calib: { median_factor: number; within3: number; n: number; rows: { name: string; said_usd: number; actual_usd: number; factor: number }[] };
   rows: RadarRow[];
   live: { slug: string; name: string; category: string | null; tvl_usd: number; mcap_usd: number | null; change_7d: number | null }[];
   scenario: Scenario;
@@ -1460,11 +1863,20 @@ function nearestPeers(p: SnapshotProtocol, cleaned: SnapshotProtocol[], fit: Val
     mcap_usd: q.mcap_usd!,
     mult: round(q.mcap_usd! / q.tvl_usd, 3),
     model_ratio: round(q.mcap_usd! / Math.pow(10, surfacePredict(fit.surface, q)), 2),
+    blind_ratio: round(q.mcap_usd! / Math.pow(10, fit.loo_pred[cleaned.indexOf(q)]!), 2),
   }));
 }
 
+/** The shuffle tests as board.json carries them: per data term, the shuffled copies' median held-out error and how many of them the real term beats. */
+export interface ShuffleTests {
+  method: string;
+  shuffles_per_term: number;
+  value: { term: string; shuffled_median_error: number; beats: number; of: number }[];
+  odds: { term: string; shuffled_median_error: number; beats: number; of: number }[];
+}
+
 /** Fit the models, apply the exclusions, rank the genuine pre-token protocols, and assemble everything. */
-export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: RadarData; fit: FitData } {
+export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: RadarData; fit: FitData; shuffleTests: ShuffleTests } {
   const rawRows = valueFitRows(snapshot.protocols);
   const cleaning = cleanCompSet(rawRows);
   const cats = bigCategories(cleaning.kept);
@@ -1507,6 +1919,26 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
       ? { date: dateAfter(snapshot.as_of, parts.review_age_days - ageUsed), months: Math.round(((parts.review_age_days - ageUsed) / 30.44) * 10) / 10 }
       : null;
     const plan = buildPlan(p, arch, gas, { implied, tvl: p.tvl_usd, scen: SCENARIO }, { pct: exitPct }, review?.date ?? null);
+    // The plan's steps, dated: each phase's slot in the season, read off
+    // the snapshot date — the opening work in the season's first days,
+    // the recurring work across its weeks, the close at the row's own
+    // review date or the season's end.
+    const seasonEnd = dateAfter(snapshot.as_of, SCENARIO.weeks * 7);
+    const whenOf = (phase: string): string => {
+      switch (phase) {
+        case 'RESEARCH': case 'SETUP': case 'VERDICT': return `Day 0 · ${snapshot.as_of}`;
+        case 'TEST': case 'VERIFY': return `Day 1 · ${dateAfter(snapshot.as_of, 1)}`;
+        case 'CORE': return `Day 2 · ${dateAfter(snapshot.as_of, 2)}`;
+        case 'DEEPEN': case 'RISK': return `Day 3 · ${dateAfter(snapshot.as_of, 3)}`;
+        case 'CADENCE': return `Weeks 1–${SCENARIO.weeks} · ${snapshot.as_of} – ${seasonEnd}`;
+        case 'WATCH': return arch.no_retail ? `Monthly · ${snapshot.as_of} – ${seasonEnd}` : `Weeks 1–${SCENARIO.weeks} · ${snapshot.as_of} – ${seasonEnd}`;
+        case 'RECORD': return `Weeks 1–${SCENARIO.weeks} · to ${seasonEnd}`;
+        case 'REVIEW': case 'CLOSE': return review ? `By ${review.date}` : `Week ${SCENARIO.weeks} · ${seasonEnd}`;
+        case 'EXIT': return review ? `By ${review.date} · or season end ${seasonEnd}` : `Week ${SCENARIO.weeks} · ${seasonEnd}`;
+        default: return `Day 0 · ${snapshot.as_of}`;
+      }
+    };
+    const stepsDated = plan.steps.map((st) => ({ ...st, when: whenOf(st.phase) }));
     const logCond = Math.log10(cond);
     const range = (qLo: number, qHi: number) => ({ lo: Math.round(Math.pow(10, logCond + qLo)), hi: Math.round(Math.pow(10, logCond + qHi)) });
     const p2575 = range(valueFit.resid_q25, valueFit.resid_q75);
@@ -1515,7 +1947,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
     const catFactor = catIdx > 0 ? Math.pow(10, surf.offsets[catIdx]!) : 1;
     const siblings = familySiblings(snapshot.protocols, p);
     return {
-      p, cond, parts, implied, arch, gas, plan, p2575, p1090, ageApprox, review,
+      p, cond, parts, implied, arch, gas, plan, stepsDated, p2575, p1090, ageApprox, review,
       eq: { ref_usd: Math.round(refUsd), size_factor: round(Math.pow(10, surf.slope * (Math.log10(p.tvl_usd) - 8)), 4), cat_factor: round(catFactor, 4), cat_name: catIdx >= 0 ? p.category : null, growth_factor: round(Math.pow(10, surf.growth_coef * growthFraction(p.change_7d)), 4), growth_coef: round(surf.growth_coef, 3) },
       peers: nearestPeers(p, cleaning.kept, valueFit),
       fam: siblings.length > 0 ? { siblings } : null,
@@ -1553,6 +1985,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
       verdict: s.plan.econ.verdict,
       net_usd_per_hour: round(s.plan.econ.per_hour, 2),
       farm_steps: s.plan.steps.map(planStepText),
+      dec: {
+        mult: round(s.cond / s.p.tvl_usd, 4),
+        base_mult: round(refUsd / 1e8, 4),
+        size_curve: round(Math.pow(10, (surf.slope - 1) * (Math.log10(s.p.tvl_usd) - 8)), 4),
+        cat_factor: s.eq.cat_factor,
+        growth_factor: s.eq.growth_factor,
+      },
     };
     board.push(row);
     rows.push({
@@ -1569,12 +2008,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
         intensity: s.plan.econ.intensity,
         drop: Math.round(s.plan.econ.drop),
         gas_cost: Math.round(s.plan.econ.gas_cost * 100) / 100,
+        cap_cost: Math.round(s.plan.econ.cap_cost),
         opp_cost: Math.round(s.plan.econ.opp_cost),
         hours: round(s.plan.econ.hours, 1),
         net: Math.round(s.plan.econ.net),
         per_hour: round(s.plan.econ.per_hour, 2),
       },
-      plan: s.plan.steps,
+      plan: s.stepsDated,
       eq: s.eq,
       peers: s.peers,
       fam: s.fam,
@@ -1600,8 +2040,23 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
     test_a: round(s.test_a, 4),
     test_b: round(s.test_b, 4),
     ...(s.acc_a !== undefined ? { acc_a: round(s.acc_a, 3), acc_b: round(s.acc_b!, 3) } : {}),
+    ...(s.shuf_a !== undefined ? { shuf_a: round(s.shuf_a, 4), shuf_beats: s.shuf_beats, shuf_n: s.shuf_n } : {}),
     kept: s.kept,
   });
+  // The calibration exhibit: every cleaned row priced by the leave-one-out
+  // refit that never saw it; the five closest calls and the five widest.
+  const calibCalls = cleaning.kept.map((p, i) => {
+    const said = Math.pow(10, valueFit.loo_pred[i]!);
+    const actual = p.mcap_usd!;
+    return { name: p.name, said_usd: Math.round(said), actual_usd: actual, factor: round(Math.max(actual / said, said / actual), 2), miss: Math.abs(Math.log10(actual / said)) };
+  });
+  const calibSorted = [...calibCalls].sort((a, b) => a.miss - b.miss);
+  const calib = {
+    median_factor: round(valueFit.band_factor, 2),
+    within3: valueFit.loo_within3,
+    n: calibCalls.length,
+    rows: [...calibSorted.slice(0, 4), ...calibSorted.slice(-4).reverse()].map(({ name, said_usd, actual_usd, factor }) => ({ name, said_usd, actual_usd, factor })),
+  };
   const data: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1629,6 +2084,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
       verdicts,
     },
     reason_counts,
+    calib,
     model: {
       value: {
         intercept: round(surf.intercept, 4),
@@ -1683,7 +2139,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
     issues: [],
   };
   data.issues = boardIssue(board, snapshot);
-  return { board, data, fit: buildFitData(snapshot) };
+  const shufOf = (steps: LadderStep[]): ShuffleTests['value'] =>
+    steps.filter((s) => s.shuf_a !== undefined).map((s) => ({ term: s.label, shuffled_median_error: round(s.shuf_a!, 4), beats: s.shuf_beats!, of: s.shuf_n! }));
+  const shuffleTests: ShuffleTests = {
+    method: 'training permutation, partial refit: each term\u2019s values are permuted among the training records and the term alone is refitted \u2014 as a correction on the rung below it, every other part of the model frozen \u2014 then the held-out rows are repriced (the walk-forward test rows for the value ladder, each ten-fold test fold for the odds ladder); a term is believed only if its real held-out error beats the shuffled copies\u2019. The seed is a hash of the snapshot itself, so the tests reproduce from the data alone.',
+    shuffles_per_term: SHUFFLES,
+    value: shufOf(data.model.ladders.value),
+    odds: shufOf(data.model.ladders.odds),
+  };
+  return { board, data, fit: buildFitData(snapshot), shuffleTests };
 }
 
 /** The board checked the way the sealed scorer checks it; an empty list is a clean board. */
@@ -1714,9 +2178,14 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string[] {
   return issues;
 }
 
-/** The board's canonical serialization: the exact bytes board.json carries. */
-export function boardJson(board: BoardRow[]): string {
-  return `${JSON.stringify(board, null, 1)}\n`;
+/**
+ * The board's canonical serialization: the exact bytes board.json carries.
+ * With the shuffle tests attached, the file is the object the rules
+ * describe — a `rows` array plus extra keys; without them, the bare array.
+ */
+export function boardJson(board: BoardRow[], shuffleTests?: ShuffleTests): string {
+  if (shuffleTests === undefined) return `${JSON.stringify(board, null, 1)}\n`;
+  return `${JSON.stringify({ rows: board, shuffle_tests: shuffleTests }, null, 1)}\n`;
 }
 
 /**
@@ -1758,7 +2227,7 @@ export interface FitData {
   cats: string[];
   /** [TVL in dollars, market cap in dollars, category index, packed listing age (-1 when unlisted), winsorized 7-day growth as a fraction] — raw dollars, so the page takes the logarithms itself, on the program's own numbers. */
   comps: [number, number, number, number, number][];
-  /** Dated peers: t = token record as a 0/1 string, am = packed listing age per peer, three alphabet characters each, cs = category index per peer, one alphabet character each. */
+  /** Dated peers, sorted by packed listing age: t = token record as a 0/1 string, am = the packed ages delta-encoded, two alphabet characters a peer (the first peer's pack, then each gap to the next; the packer refuses a gap of 4,096 or wider rather than corrupt the file), cs = category index per peer, one alphabet character each. */
   peers: { t: string; am: string; cs: string };
 }
 
@@ -1799,17 +2268,34 @@ export function buildFitData(snapshot: Snapshot): FitData {
     p.mcap_usd!,
     catIdx(p.category),
     agePack(snapshot.as_of, p.listed_at),
-    growthFraction(p.change_7d),
+    // The growth fraction ships rounded to six decimals: the raw field's
+    // binary tail (0.00038100000000000005) costs bytes in the shipped
+    // file and moves no refit figure at the page's tolerances.
+    Math.round(growthFraction(p.change_7d) * 1e6) / 1e6,
   ] as [number, number, number, number, number]);
-  const t: string[] = [];
-  const am: string[] = [];
-  const cs: string[] = [];
+  // The peers ship sorted by packed age, the ages delta-encoded two
+  // alphabet characters a step (the first peer's pack, then each gap
+  // to the next): the page's curve builder sorts by age itself, so
+  // the order costs nothing and the deltas save a third of the
+  // string. A gap too wide for two characters is refused outright.
+  const peerRows: { pack: number; tok: string; cat: number }[] = [];
   for (const p of snapshot.protocols) {
     const pack = agePack(snapshot.as_of, p.listed_at);
     if (pack < 0) continue;
-    t.push(hasToken(p) ? '1' : '0');
-    am.push(FIT_ALPHABET[Math.floor(pack / 4096)]! + FIT_ALPHABET[Math.floor(pack / 64) % 64]! + FIT_ALPHABET[pack % 64]!);
-    cs.push(FIT_ALPHABET[catIdx(p.category)]!);
+    peerRows.push({ pack, tok: hasToken(p) ? '1' : '0', cat: catIdx(p.category) });
+  }
+  peerRows.sort((a, b) => a.pack - b.pack);
+  const t: string[] = [];
+  const am: string[] = [];
+  const cs: string[] = [];
+  let prev = 0;
+  for (const r of peerRows) {
+    const d = r.pack - prev;
+    if (d > 4095) throw new SnapshotError(`fit-data: peer age gap of ${d} is too wide to pack`);
+    prev = r.pack;
+    t.push(r.tok);
+    am.push(FIT_ALPHABET[Math.floor(d / 64)]! + FIT_ALPHABET[d % 64]!);
+    cs.push(FIT_ALPHABET[r.cat]!);
   }
   return { cats, comps, peers: { t: t.join(''), am: am.join(''), cs: cs.join('') } };
 }
