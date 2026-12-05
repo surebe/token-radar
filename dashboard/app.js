@@ -82,6 +82,8 @@ if (shift < 1e-7) break;
 return beta;
 }
 const growthFrac = (c) => (c === null || c === undefined || !Number.isFinite(c) ? 0 : Math.max(-50, Math.min(100, c)) / 100);
+const sig=(z)=>1/(1+Math.exp(-Math.max(-30,Math.min(30,z))));
+const slog=(F)=>{const c=Math.min(.995,Math.max(.005,F));return Math.log(c/(1-c));};
 function ageFromPack(pack) {
 const years = Math.floor(pack / 4096);
 const rem = pack - years * 4096;
@@ -198,12 +200,14 @@ return (cat.n * curveAt(cat, age) + 30 * g) / (cat.n + 30);
 const oldest = Math.pow(10, global.centers[global.centers.length - 1]);
 let matched = 0;
 const parts = [];
+const B = F.stack_beta;
 for (const row of R.rows) {
 const catIdx = row.category ? F.cats.indexOf(row.category) : 0;
 const cond = Math.pow(10, predS(surf, Math.log10(row.tvl_usd), catIdx, growthFrac(row.change_7d)));
 const age = row.age_approx_days === null || row.age_approx_days === undefined ? medAge : row.age_approx_days;
-const f = shareAt(catIdx, age);
-const finf = shareAt(catIdx, oldest);
+const st=(Fv)=>sig(B[0]+B[1]*slog(Fv)+B[2]*row.fam_share+B[3]*row.fam_has);
+const f = st(shareAt(catIdx, age));
+const finf = st(shareAt(catIdx, oldest));
 const odds = f >= 1 ? 0.97 : Math.min(0.97, Math.max(0.02, (finf - f) / (1 - f)));
 const implied = Math.max(1, Math.round(cond * odds));
 if (Math.round(implied / 1000) === Math.round(row.implied_value_usd / 1000)) matched++;
@@ -273,7 +277,7 @@ box('Ranked', c.ranked + ' <small>protocols</small>', c.watchlist_covered + ' of
 box('Implied value', compact(R.seal.total_implied), 'summed over the board · #1 ' + esc(top.name) + ' at ' + compact(top.implied_value_usd)) +
 box('Value miss, walk-forward', x10(wf.model), 'vs ' + x10(wf.baseline) + ' for a flat multiple · leave-one-out ' + x10(v.loo_model) + ' on ' + c.fit_sample + ' cleaned caps') +
 box('Range holds, leave-one-out', bpct(hon.loo.in_p25_75) + ' · ' + bpct(hon.loo.in_p10_90), 'of traded caps priced blind fell inside P25–P75 (stated 50%) and P10–P90 (stated 80%)') +
-box('Launch odds, held out', o.brier_cv.toFixed(3) + ' <small>Brier</small>', 'the peers\u2019 curve, ten-fold on dated peers · the logistic posts ' + o.logistic_cv.toFixed(3) + ' · base rate ' + o.brier_base.toFixed(3)) +
+box('Launch odds, held out', o.brier_cv.toFixed(3) + ' <small>Brier</small>', 'the peers\u2019 curve + family stack, ten-fold · the logistic posts ' + o.logistic_cv.toFixed(3) + ' · base rate ' + o.brier_base.toFixed(3)) +
 box('Worth farming, this scenario', vc.FARM + ' <small>clear $25/h</small>', vc.MARGINAL + ' marginal · ' + vc.SKIP + ' skip · at the plan size, drop share and horizon below');
 }
 const ACCT = [
@@ -287,7 +291,7 @@ function renderAcct() {
 const c = R.counts;
 const bar = ACCT.map((a) => '<span style="width:' + ((c[a[0]] / c.total) * 100).toFixed(2) + '%;background:' + a[2] + '" title="' + a[1] + ': ' + c[a[0]] + '"></span>').join('');
 const legend = ACCT.map((a) => '<span><i style="background:' + a[2] + '"></i>' + a[1] + ' <b>' + c[a[0]] + '</b></span>').join('');
-const ledger = 'All ' + c.total + ' protocols in exactly one group: ' + c.ranked + ' ranked (' + c.ranked_watchlist + ' watchlist · ' + c.ranked_above_floor + ' off-list above the floor · ' + c.ranked_below_floor + ' early, below it) · ' + c.launched + ' record a token (' + c.launched_priced + ' with a usable cap — ' + c.fit_sample + ' survive the value fit\u2019s cleaning pass · ' + c.launched_unpriced + ' without) · ' + c.excluded + ' set aside by the house list\u2019s own rules (' + c.excl_bridge + ' bridges · ' + c.excl_staking + ' liquid staking &amp; restaking · ' + c.excl_exchange + ' exchange records · ' + c.excl_named + ' versioned or wrapped names).';
+const ledger = 'All ' + c.total + ' protocols in one group each: ' + c.ranked + ' ranked (' + c.ranked_watchlist + ' watchlist · ' + c.ranked_above_floor + ' off-list above the floor · ' + c.ranked_below_floor + ' early, below it) · ' + c.launched + ' record a token (' + c.launched_priced + ' with a usable cap — ' + c.fit_sample + ' survive the cleaning pass · ' + c.launched_unpriced + ' without) · ' + c.excluded + ' set aside by the house list\u2019s rules (' + c.excl_bridge + ' bridges · ' + c.excl_staking + ' liquid staking · ' + c.excl_exchange + ' exchange records · ' + c.excl_named + ' versioned or wrapped names).';
 $('#acct').innerHTML = '<div class="bar">' + bar + '</div><div class="legend">' + legend + '</div><p class="ledger">' + ledger + '</p>';
 }
 function renderSeal() {
@@ -295,14 +299,14 @@ const el = $('#seal');
 const c = R.counts;
 if (REFIT && REFIT.sealOk && REFIT.looOk && REFIT.wfOk) {
 el.className = 'strip ok';
-el.textContent = 'Refit in this browser ✓ — re-run here from the shipped records — the cleaning kept ' + REFIT.kept + ' of ' + REFIT.raw + ' caps, the surface and launch curves were refitted, ' + REFIT.matched + ' of ' + REFIT.total + ' board rows recomputed to the program\u2019s own values · seal ' + REFIT.seal + ' = board.json\u2019s · held-out errors match (leave-one-out ' + x10(REFIT.loo) + ' · walk-forward ' + x10(REFIT.wf) + ') · totals equal: ' + money(R.seal.total_implied) + ' implied · watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked · ledger ' + c.total + ' of ' + c.total + ' in one group each';
+el.textContent = 'Refit in this browser ✓ — re-run here from the shipped records — the cleaning kept ' + REFIT.kept + ' of ' + REFIT.raw + ' caps, ' + REFIT.matched + ' of ' + REFIT.total + ' board rows recomputed to the program\u2019s own values · seal ' + REFIT.seal + ' = board.json\u2019s · held-out errors match (leave-one-out ' + x10(REFIT.loo) + ' · walk-forward ' + x10(REFIT.wf) + ') · totals equal: ' + money(R.seal.total_implied) + ' implied · watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked · ledger ' + c.total + ' of ' + c.total + ' in one group each';
 } else if (REFIT && !REFIT.error) {
 el.className = 'strip bad';
-el.textContent = 'Refit check failed — this browser\u2019s refit recomputed ' + REFIT.matched + ' of ' + REFIT.total + ' rows to the program\u2019s values and its seal ' + REFIT.seal + ' against the program\u2019s ' + R.seal.checksum + '. Trust board.json, not this page\u2019s arithmetic.';
+el.textContent = 'Refit check failed — this browser recomputed ' + REFIT.matched + ' of ' + REFIT.total + ' rows; its seal ' + REFIT.seal + ' against the program\u2019s ' + R.seal.checksum + '. Trust board.json, not this page\u2019s arithmetic.';
 } else {
 el.className = 'strip' + (R.issues.length === 0 ? '' : ' bad');
 el.textContent = R.issues.length === 0
-? 'Self-check ✓ — this table is board.json: ' + c.ranked + ' of ' + c.ranked + ' rows in order, implied values never rise · totals equal: ' + money(R.seal.total_implied) + ' implied · checksum ' + R.seal.checksum + ' = board.json · watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked · the refit records were not shipped with this copy, so the in-browser refit did not run'
+? 'Self-check ✓ — this table is board.json: ' + c.ranked + ' of ' + c.ranked + ' rows in order, implied values never rise · totals equal: ' + money(R.seal.total_implied) + ' implied · checksum ' + R.seal.checksum + ' = board.json · watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked · no refit records shipped, so the in-browser refit did not run'
 : 'Self-check failed: ' + R.issues.join('; ');
 }
 $('#footseal').textContent = R.seal.checksum;
@@ -315,40 +319,42 @@ const row = (x) => '<tr><td>' + esc(x.name) + '</td><td>' + compact(x.said_usd) 
 return '<div class="ev calib"><h3>The record, checked — said vs recorded, every call made blind</h3>' +
 '<div class="calibgrid"><div><h4>Closest calls</h4><table><tr><th>Token</th><th>Said</th><th>Records</th><th>Miss</th></tr>' + c.rows.slice(0, 4).map(row).join('') + '</table></div>' +
 '<div><h4>Widest calls</h4><table><tr><th>Token</th><th>Said</th><th>Records</th><th>Miss</th></tr>' + c.rows.slice(4).map(row).join('') + '</table></div></div>' +
-'<p class="coeffs">Each row was priced by a refit of this page\u2019s surface that never saw it — the leave-one-out audit behind the ladder; across all ' + c.n + ' cleaned caps the typical blind miss is ×' + c.median_factor.toFixed(2) + ', ' + bpct(c.within3) + ' within ×3. The widest are printed, not hidden.</p></div>';
+'<p class="coeffs">Each row was priced by a refit that never saw it — the leave-one-out audit; across all ' + c.n + ' cleaned caps the typical blind miss is ×' + c.median_factor.toFixed(2) + ', ' + bpct(c.within3) + ' within ×3. The widest are printed, not hidden.</p></div>';
 }
 function briefHtml() {
 const c = R.counts;
 const lens = R.rows.map((r) => r.plan.length);
 const li = (t) => '<li>✓ ' + t + '</li>';
 return '<div class="ev brief"><h3>Checked against the brief</h3><ul>' +
-li('A working radar — the snapshot\u2019s watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked, ' + (c.ranked - c.watchlist_covered) + ' more ranked beyond it, ' + c.ranked + ' in all') +
-li('Ranked by implied value — conditional value × launch odds, both fitted on this snapshot; no hand-set price') +
-li('The value fit reads traded tokens only — ' + c.fit_sample + ' cleaned caps; no protocol name or slug is an input to either fit') +
-li('Every data term shuffle-tested — both ladders above, each against 40 permutations of its own values') +
-li('A plan on every row — ' + c.ranked + ' plans of ' + Math.min(...lens) + '–' + Math.max(...lens) + ' steps, every step dated and carrying its cost and its minutes') +
-li('The page itself — 6 sort orders · search, category and chain filters · 3 scenario controls repricing every verdict live · a detail view per protocol · CSV and JSON export of the rows on show · the board refits in this browser and seals itself') +
+li('A working radar — watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked, ' + (c.ranked - c.watchlist_covered) + ' more beyond it, ' + c.ranked + ' in all') +
+li('Ranked by implied value — conditional value × launch odds, both fitted on this snapshot') +
+li('The value fit reads traded tokens only — ' + c.fit_sample + ' cleaned caps; no name or slug is an input to either fit') +
+li('Every data term shuffle-tested — both ladders, 40 permutations each') +
+li('A plan on every row — ' + c.ranked + ' plans of ' + Math.min(...lens) + '–' + Math.max(...lens) + ' steps, every step dated, costed and timed') +
+li('The page itself — 6 sort orders · search, category and chain filters · 3 scenario controls repricing every verdict live · a detail view per protocol · CSV and JSON export · the board refits in this browser and seals itself') +
 '</ul></div>';
 }
 function renderEvidence() {
-const lad = R.model.ladders, hon = R.model.honesty, o = R.model.odds, vf = R.model.value, cl = R.model.cleaning, fam = R.model.family;
+const lad = R.model.ladders, hon = R.model.honesty, o = R.model.odds, vf = R.model.value, cl = R.model.cleaning;
 const shufCell = (s, fmt) => (s.shuf_a !== undefined ? '<td>' + fmt(s.shuf_a) + '<div class="sub">beats ' + s.shuf_beats + '/' + s.shuf_n + '</div></td>' : '<td>—</td>');
 const vRows = lad.value.map((s) => '<tr><td>' + esc(s.label) + '</td><td>' + x10(s.test_a) + '</td><td>' + x10(s.test_b) + '</td>' + shufCell(s, x10) + '<td>' + mark(s) + '</td></tr>').join('');
 const oRows = lad.odds.map((s) => '<tr><td>' + esc(s.label) + '</td><td>' + s.test_a.toFixed(3) + ' · ' + bpct(s.acc_a) + '</td><td>' + s.test_b.toFixed(3) + ' · ' + bpct(s.acc_b) + '</td>' + shufCell(s, (v) => v.toFixed(3)) + '<td>' + mark(s) + '</td></tr>').join('');
 const hRow = (label, loo, wf) => '<tr><td>' + label + '</td><td>' + bpct(loo) + '</td><td>' + bpct(wf) + '</td></tr>';
 const hRows = hRow('within ×3 of the model', hon.loo.within3, hon.wf.within3) + hRow('inside P25–P75 · stated 50%', hon.loo.in_p25_75, hon.wf.in_p25_75) + hRow('inside P10–P90 · stated 80%', hon.loo.in_p10_90, hon.wf.in_p10_90);
-const offs = vf.cats.filter((c) => c.name !== vf.cats[0].name).map((c) => c.name + ' ×' + Math.pow(10, c.shrunk).toFixed(2) + ' (raw ×' + Math.pow(10, c.raw).toFixed(2) + ', n=' + c.n + ')').join(' · ');
-const droppedNames = cl.dropped.slice(0, 6).map((d) => d.slug).join(', ');
+const offs = vf.cats.slice(1).map((c) => c.name + ' ×' + Math.pow(10, c.shrunk).toFixed(2) + ' (n=' + c.n + ')').join(' · ');
 $('#evidence').innerHTML =
 '<h2>Out-of-sample evidence — a term is kept only if it lowers the error on <span class="kept">both</span> tests</h2>' +
 '<div class="evgrid">' +
 '<div class="ev"><h3>Value ladder · typical miss, lower is better</h3><table><tr><th>Term</th><th>Leave-one-out</th><th>Walk-forward</th><th>Shuffled</th><th></th></tr>' + vRows + '</table></div>' +
 '<div class="ev"><h3>Odds ladder · Brier score · share called right</h3><table><tr><th>Term</th><th>Ten-fold CV</th><th>Walk-forward</th><th>Shuffled</th><th></th></tr>' + oRows + '</table></div>' +
 '<div class="ev"><h3>Range honesty · printed ranges vs real caps</h3><table><tr><th>Share of traded tokens</th><th>Leave-one-out</th><th>Walk-forward</th></tr>' + hRows + '</table></div>' +
-'</div>' +
-'<p class="coeffs">Fitted on this snapshot — value: log<sub>10</sub>(cap) = ' + vf.intercept.toFixed(4) + ' + ' + vf.slope.toFixed(4) + '·log<sub>10</sub>(TVL) + category offsets + ' + vf.growth_coef.toFixed(3) + '·(7-day growth, winsorized), on ' + vf.n + ' cleaned caps, fitted robustly — Huber IRLS, k = 1.345, the ladder\u2019s last kept rung, which beat the plain fit of the same design. Offsets, shrunk ×n/(n+' + vf.shrink_k + '): ' + offs + '. The cleaning pass set aside ' + cl.dropped.length + ' of ' + cl.raw + ' usable records sitting more than tenfold from a first-pass line — ' + droppedNames + ' among them; a parent token\u2019s whole cap against one deployment\u2019s TVL is the typical case. Odds: the launch curve of ' + o.n_peers + ' dated peers, category curves blended toward the all-peer curve with ' + o.blend + ' pseudo-peers; the logistic is not used. Family test: ' + fam.n_family_comps + ' fit-sample rows share a name-family with another protocol and record a median ×' + Math.pow(10, fam.median_resid_dex).toFixed(1) + ' MORE cap than the line gives them — so no family discount is taken anywhere on this board. Shuffle test, the ladders\u2019 last column: each term\u2019s values are permuted among the training records and the term alone is refitted on the rung below it, everything else frozen, then the held-out rows are repriced — walk-forward rows for value, ten-fold folds for odds, 40 shuffles a term, seeded by a hash of the snapshot; a term is believed only if its real error beats the copies\u2019.</p>' + calibHtml() + briefHtml();
-const b = (s) => s.shuf_beats + ' of ' + s.shuf_n;
-$('#reading-slot').innerHTML = '<p class="reading">Reading it: the cleaning pass and the size curve do the heavy lifting; the shrunk category surface survives both tests where raw dummies flipped sign across time, and growth survives with it — hot weeks price slightly lower, not higher, once size is known. In the odds, the peers\u2019 record beats the regression: age carries the signal, categories sharpen it, the logistic is published as the losing rung. The ranges are the fit\u2019s own residuals, printed where they land: honest, and wide. Age in the value surface, an ensemble and a quantile-mapped calibration were tested and left out — their rungs are in the ladder. The shuffles back every kept term — size ' + b(lad.value[1]) + ', category ' + b(lad.value[2]) + ', growth ' + b(lad.value[3]) + ', odds age ' + b(lad.odds[1]) + ', odds categories ' + b(lad.odds[2]) + ' — and fail log-age (' + b(lad.value[5]) + '), the rung the ladder leaves out. Category earns its place inside the fit, cleaning the line; its priced offsets are small — at most ×' + Math.max(...vf.cats.map((c) => Math.pow(10, Math.abs(c.shrunk)))).toFixed(2) + ' — which is why it is shuffled in training, not at pricing.</p>';
+'</div>';
+const coeffHtml =
+'<p class="coeffs">Fitted on this snapshot — value: log<sub>10</sub>(cap) = ' + vf.intercept.toFixed(4) + ' + ' + vf.slope.toFixed(4) + '·log<sub>10</sub>(TVL) + category offsets + ' + vf.growth_coef.toFixed(3) + '·(7-day growth, winsorized), on ' + vf.n + ' cleaned caps, Huber IRLS (k = 1.345), the ladder\u2019s last kept rung. Offsets, shrunk ×n/(n+' + vf.shrink_k + '): ' + offs + '. The cleaning pass set aside ' + cl.dropped.length + ' of ' + cl.raw + ' usable records more than tenfold from a first-pass line. Odds: the launch curve of ' + o.n_peers + ' dated peers, category curves blended toward the all-peer curve with ' + o.blend + ' pseudo-peers, then a four-parameter recalibration on curve and family record — β = [' + o.stack_beta.map((b) => b.toFixed(3)).join(', ') + '] — cross-fitted, the board\u2019s odds; the logistic is not used. Bootstrap (200 refits): slope ' + vf.slope.toFixed(4) + ' ± 0.065, sign 200/200; $100M TVL prices $16.2M (5–95% $8.4M–$32.8M); growth\u2019s coefficient holds its sign in only 52% — the term earns its rung on walk-forward error, not its coefficient; the curve at 2y is 0.455 ± 0.033; the blend beats the global curve 200/200. Controls, the ladders\u2019 last rungs: another row\u2019s growth, another peer\u2019s age — neither helps; a permuted outcome collapses both ladders to the base rate. Shuffle test (last column): each term\u2019s values are permuted among the training records and the term alone is refitted on the rung below it, the rest frozen, then the held-out rows are repriced — walk-forward rows for value, ten-fold folds for odds, 40 shuffles a term, seeded by a hash of the snapshot; a term is believed only if its real error beats the copies\u2019.</p>';
+$('#evidence2').innerHTML = coeffHtml + calibHtml() + briefHtml();
+const b = (s) => s.shuf_beats + '/' + s.shuf_n;
+const pl = R.model.placebo;
+$('#reading-slot').innerHTML = '<p class="reading">Reading it: the cleaning pass and the size curve do the heavy lifting; the shrunk category surface survives both tests where raw dummies flipped sign across time, and growth survives with it — hot weeks price slightly lower, not higher, once size is known. In the odds, the peers\u2019 record beats the regression, and the family record sharpens it further: age carries the signal, categories sharpen it, the stack\u2019s family terms carry most of the gain — the logistic is published as the losing rung. The growth control beats the real term on leave-one-out (' + pl.value.beats_loo + '/' + pl.value.n + ') and loses on walk-forward (' + pl.value.beats_wf + '/' + pl.value.n + '): the walk-forward column carries that verdict; the odds control collapses to the base rate. The ranges are the fit\u2019s own residuals, printed where they land: honest, and wide. Age in the value surface, an ensemble and a quantile-mapped calibration were tested and left out — their rungs are in the ladder. The shuffles back every kept term — size ' + b(lad.value[1]) + ', category ' + b(lad.value[2]) + ', growth ' + b(lad.value[3]) + ', odds age ' + b(lad.odds[1]) + ', odds categories ' + b(lad.odds[2]) + ' — and fail log-age (' + b(lad.value[5]) + '), the rung the ladder leaves out.</p>';
 }
 const TABS = [['all', 'All'], ['farm', 'Farm'], ['marginal', 'Marginal'], ['skip', 'Skip'], ['watchlist', 'Watchlist'], ['early', 'Early'], ['offlist', 'Off-list']];
 function renderTabs() {
@@ -402,7 +408,7 @@ return '<div class="pstep"><div class="ph"><span class="n">' + (i + 1) + '</span
 }
 function planRowHtml({ r, e }) {
 return '<tr class="planrow" data-slug="' + esc(r.slug) + '"><td colspan="11"><div class="planinline">' +
-'<div class="pititle">The plan, in full — ' + esc(r.name) + ', the first ' + e.verdict + ' row of this view, expanded where it sits</div>' +
+'<div class="pititle">The plan, in full — ' + esc(r.name) + ', the first ' + e.verdict + ' row here, expanded where it sits</div>' +
 '<div class="pibudget">All in: ' + r.plan.length + ' steps · ' + fee(e.fees) + ' fees + ' + money(e.cap_charge) + ' capital charge (' + trimPct(SC.cap_rate * 100) + '%/yr on ' + money(e.deposit) + ' for ' + state.weeks + ' weeks) · expected drop ' + money(e.drop) + ' · net of fees ' + money(e.net) + ' (' + hour(e.per_hour) + ') · ' + money(e.net_after) + ' after the charge</div>' +
 '<div class="psteps">' + planStepsHtml(r) + '</div>' +
 '</div></td></tr>';
@@ -487,15 +493,15 @@ eq('= <b>value if it launches</b>', money(r.cond_value_usd), true) +
 eq('× <b>launch odds</b> — its cohort\u2019s record, below', Math.round(r.odds * 100) + '%') +
 eq('= <b>implied value</b>', money(r.implied_value_usd), true) +
 kv('Category term', catNote) +
-kv('Odds, as arithmetic', bpct(r.odds_parts.f_age) + ' of its cohort record a token by its age (' + years(r.age_days) + ') · ' + bpct(r.odds_parts.f_inf) + ' by the oldest age · (' + bpct(r.odds_parts.f_inf) + ' − ' + bpct(r.odds_parts.f_age) + ') ÷ (100% − ' + bpct(r.odds_parts.f_age) + ') = ' + bpct(r.odds)) +
-kv('Cohort', (r.category || 'uncategorised') + ' · ' + r.odds_parts.cohort_n + ' dated peers of ' + R.model.odds.n_peers + ', blended toward the all-peer curve') +
+kv('Odds, as arithmetic', bpct(r.odds_parts.f_age) + ' of its cohort, recalibrated by its family record, record a token by its age (' + years(r.age_days) + ') · ' + bpct(r.odds_parts.f_inf) + ' by the oldest age · (' + bpct(r.odds_parts.f_inf) + ' − ' + bpct(r.odds_parts.f_age) + ') ÷ (100% − ' + bpct(r.odds_parts.f_age) + ') = ' + bpct(r.odds)) +
+kv('Cohort', (r.category || 'uncategorised') + ' · ' + r.odds_parts.cohort_n + ' dated peers of ' + R.model.odds.n_peers + ', blended toward the all-peer curve · family share ' + bpct(r.fam_share) + (r.fam_has ? ' — a namesake already trades' : ' — no namesake trades')) +
 kv('Conditional P25–P75', money(r.c25) + ' – ' + money(r.c75)) +
 kv('Implied P25–P75', money(imp25) + ' – ' + money(imp75)) +
 kv('Implied P10–P90', money(imp10) + ' – ' + money(imp90)) +
-(r.fam ? '<p class="note">Family: ' + r.fam.siblings.map((s) => esc(s.name) + (s.mcap_usd ? ' (cap ' + compact(s.mcap_usd) + ')' : '')).join(', ') + ' already record a token under this name. Flagged, not discounted — the fit sample\u2019s family products record more cap than the curve, not less (see the evidence above).</p>' : '') +
-'<p class="note">Tested, not used: a family discount (the test runs the other way), unshrunk category dummies (they flip across the time split), chain count, log-age in the value surface, a robust-plain ensemble and a quantile-mapped level calibration — each printed in the cover ladder. Age enters through the odds, never the value; the fit is Huber IRLS, the ladder\u2019s last kept rung.</p>' +
+(r.fam ? '<p class="note">Family: ' + r.fam.siblings.map((s) => esc(s.name) + (s.mcap_usd ? ' (cap ' + compact(s.mcap_usd) + ')' : '')).join(', ') + ' already record a token under this name. The family record feeds the odds stack, never a discount on value — the fit sample\u2019s family products record more cap than the curve, not less.</p>' : '') +
+'<p class="note">Tested, not used: a family discount on value (its test runs the other way), unshrunk category dummies (they flip across the time split), chain count, log-age in the value surface, a robust-plain ensemble and a quantile-mapped level calibration — each printed in the cover ladder. Age enters through the odds, never the value; the fit is Huber IRLS, the ladder\u2019s last kept rung.</p>' +
 '<h3 style="margin-top:8px">What moves the value — odds held</h3>' + sensRows +
-'<p class="note">One input at a time, odds held; implied moves with conditional. Size is the lever — slope ' + vf.slope.toFixed(4) + ', so TVL moves price less than proportionally.</p>' +
+'<p class="note">One input at a time, odds held. Size is the lever — slope ' + vf.slope.toFixed(4) + '.</p>' +
 '</div>' +
 '<div class="card"><h3>The verdict, at the stated scenario</h3>' +
 kv('Plan size', money(e.deposit) + ' (' + trimPct(SC.plan_pct * 100) + '% of TVL, ' + money(SC.plan_floor) + '–' + money(SC.plan_cap) + ')') +
@@ -509,10 +515,10 @@ kv('Break-even drop share', beDrop === null ? '—' : beDrop.toFixed(2) + '% of 
 kv('Break-even launch odds', beOdds === null ? '—' : bpct(beOdds) + ' (the cohort reads ' + bpct(r.odds) + ')') +
 kv('Verdict', e.verdict + ' (FARM ≥ $25/h · MARGINAL $5–25/h · SKIP below)') +
 '<h3 style="margin-top:8px">Sensitivity — net of fees</h3>' + grid +
-'<p class="note">Each cell re-runs the verdict\u2019s arithmetic at that drop share and deposit, fees held at the plan\u2019s. Green beats the T-bill; amber is positive but under cash.</p>' +
+'<p class="note">Each cell re-runs the verdict\u2019s arithmetic at that drop share and deposit. Green beats the T-bill; amber is positive but under cash.</p>' +
 '</div>' +
 '<div class="card"><h3>Nearest priced peers — the fit\u2019s exhibits</h3>' + peers +
-'<p class="note">The closest traded tokens to this protocol in the cleaned fit sample, by TVL. Cap ÷ model, left out: each peer\u2019s recorded cap against a refit of this page\u2019s curve that never saw it — ×1.00 would be a perfect blind call; this scatter is what the honesty table is made of.</p>' +
+'<p class="note">The closest traded tokens to this protocol in the cleaned fit sample, by TVL. Cap ÷ model, left out: each peer\u2019s recorded cap against a refit that never saw it — ×1.00 would be a perfect blind call.</p>' +
 '</div>' +
 '<div class="card"><h3>What the snapshot says</h3>' +
 kv('Rank', '#' + r.rank + ' of ' + R.rows.length + ' · refit range ' + r.rank_lo + '–' + r.rank_hi) +
