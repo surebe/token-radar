@@ -10,7 +10,7 @@
 <header class="top">
 <div class="brand">
 <h1>Token Launch Radar</h1>
-<p class="formula-line">Implied value = <b>value if it launches</b> (a log-log line with shrunk category offsets, fitted robustly — Huber IRLS — on this snapshot's traded tokens, after a cleaning pass) × <b>launch odds</b> (the peers' own launch curve, read by category and recalibrated on the name-family record). Every coefficient is fitted on this snapshot, tested held-out, and refitted in this browser from the shipped records, before the board is drawn. The farm verdicts are one stated scenario's arithmetic, not promises.</p>
+<p class="formula-line">Implied value = <b>value if it launches</b> (a log-log line with shrunk category offsets on this snapshot's traded tokens, after a cleaning pass) × <b>launch odds</b> (the peers' own launch curve, read by category and recalibrated on the name-family record). Every coefficient is fitted here, tested held-out, and refitted in this browser from the shipped records before the board is drawn. The farm verdicts are one stated scenario's arithmetic, not promises.</p>
 </div>
 <div class="meta" id="meta"></div>
 </header>
@@ -55,18 +55,18 @@
 </table>
 </div>
 <section class="evidence" id="evidence2"></section>
-<p class="hint">Range: where the row ranks across 200 bootstrap refits of the value fit (middle 90%), odds held; the range under each implied value is its P25–P75 from the fit's leave-one-out residuals. Verdicts recompute live at your plan size, drop share and horizon; each detail's plan is board.json's canonical one (plan 0.02% of TVL, $250–$10,000 · drop 7% of implied · 12 weeks · fees include a flat $1.00 withdrawal and a 2%/yr capital charge).</p>
+<p class="hint">Range: where the row ranks across 200 bootstrap refits of the value fit (middle 90%), odds held; under each implied value, its P25–P75 from the fit's leave-one-out residuals. Verdicts recompute live at your plan size, drop share and horizon; each detail shows board.json's canonical plan (0.02% of TVL, $250–$10,000 · drop 7% of implied · 12 weeks · fees include a flat $1.00 withdrawal, 2%/yr capital charge).</p>
 <div id="reading-slot"></div>
 
 <section id="view-detail" hidden></section>
 
 <section class="smallprint">
 <h3>How to read this page, and what the data cannot say</h3>
-<p>The odds are the peers' record, not a prophecy: the launch curve learns, from protocols at $5M of TVL or more, what share record a token by each age — the snapshot holds no launch dates, so the curve is a cross-section read as a life table, and a protocol's odds are the share of its cohort's launches still ahead of it. "Records no token" means both token fields (CoinGecko id and symbol) empty; 258 protocols carry exactly one, so a one-field rule misreads the population both ways. The value fit learns from traded tokens that record a cap, after the cleaning pass set aside 28 of the 128 usable records. Listing dates are missing for 113 protocols, two on the watchlist; their ages are imputed at the median and flagged on their rows. Seven-day growth is winsorized to [−50%, +100%]; the raw field runs to +4,448%. The snapshot carries no parent field, so a family is a camel-split name stem, joined only when both lines record the same token symbol; the value fit takes no family discount. The verdicts' one scenario is printed above the board; change it and every verdict moves. Nothing here is financial advice.</p>
+<p>The odds are the peers' record, not a prophecy: the launch curve learns, from protocols at $5M of TVL or more, what share record a token by each age — the snapshot holds no launch dates, so the curve is a cross-section read as a life table, and a protocol's odds are the share of its cohort's launches still ahead of it. "Records no token" means both token fields (CoinGecko id and symbol) empty; 258 protocols carry exactly one — a one-field rule misreads the population both ways. The value fit learns from traded tokens that record a cap; the cleaning pass set aside 28 of the 128 usable records. Listing dates are missing for 113 protocols, two on the watchlist; their ages are imputed at the median and flagged on their rows. Seven-day growth is winsorized to [−50%, +100%]; raw, it runs to +4,448%. The snapshot carries no parent field, so a family is a camel-split name stem, joined only when both lines record the same token symbol; the value fit takes no family discount. The verdicts' one scenario is printed above the board; change it and every verdict moves. Nothing here is financial advice.</p>
 </section>
 
 <footer>
-<p>Method in one line: implied value = fitted conditional value × stacked launch odds, both fitted on this snapshot — by the program that built this page, and again by this page itself; exclusions are the snapshot's own watchlist rule without its $50M floor. Board seal: <span id="footseal"></span>. Verdicts are scenario arithmetic, not predictions.</p>
+<p>Method in one line: implied value = fitted conditional value × stacked launch odds, both fitted on this snapshot — by the program, then again by this page itself; exclusions are the snapshot's own watchlist rule without its $50M floor. Board seal: <span id="footseal"></span>.</p>
 </footer>
 
 <script src="../data.js"></script>

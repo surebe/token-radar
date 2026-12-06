@@ -1267,24 +1267,32 @@ function stackLogit(F: number): number {
 }
 
 /**
- * The cross-fitted odds stack: a four-parameter logistic recalibration
+ * The cross-fitted odds stack: a five-parameter logistic recalibration
  * stacked on the cohort curve,
- *   Fhat(p) = sigma(beta0 + beta1*logit(F_cohort(p)) + beta2*famShare(p) + beta3*famHas(p)).
+ *   Fhat(p) = sigma(beta0 + beta1*logit(F_cohort(p)) + beta2*famShare(p) + beta3*famHas(p) + beta4*growthZ(p)),
+ * growthZ being the peer's own winsorized 7-day growth standardized on
+ * the training peers (V7: the cohort curve and the family record are
+ * both blind to a peer's current growth; stacked on top of them it is
+ * worth −0.009 of walk-forward Brier, and a permuted growth column
+ * gives the gain back — see the ladder's control row).
  * Cross-fitting = the stack is fitted on out-of-fold cohort
  * predictions inside the training set (the same i%10 fold rule the
  * ladder scores by), so the recalibration is never tuned on the
  * in-sample curve predictions; the base cohort fit is then refit on
  * the whole training set for test rows. Full-sample coefficients on
- * this snapshot: beta = [-2.308, +1.075, +3.926, +1.080] (V6.1,
- * symbol-confirmed grouping; V6 was [-2.049, +1.055, +3.496, +1.072]).
+ * this snapshot: beta = [-2.378, +1.031, +4.014, +1.087, -0.369] (V7;
+ * V6.1, symbol-confirmed grouping, was [-2.308, +1.075, +3.926, +1.080]).
  */
 export interface OddsStack {
   beta: number[];
   cohort: CohortOdds;
   fam: (p: SnapshotProtocol) => { share: number; has: number };
+  /** The training set's mean and sd of winsorized 7-day growth: the stack's fifth term reads a peer's own growth against them. */
+  gMean: number;
+  gSd: number;
 }
 
-export function fitOddsStack(train: SnapshotProtocol[], asOf: string): OddsStack {
+export function fitOddsStack(train: SnapshotProtocol[], asOf: string, useGrowth = true): OddsStack {
   const ageOf = (p: SnapshotProtocol) => ageDaysApprox(asOf, p.listed_at)!;
   const oof = new Array<number>(train.length).fill(0);
   for (let f = 0; f < 10; f++) {
@@ -1293,17 +1301,25 @@ export function fitOddsStack(train: SnapshotProtocol[], asOf: string): OddsStack
     train.forEach((p, i) => { if (i % 10 === f) oof[i] = cohortShareAt(fit, p.category, ageOf(p)); });
   }
   const fam = familyStats(train);
-  const fOf = (p: SnapshotProtocol, F: number) => [1, stackLogit(F), fam(p).share, fam(p).has];
+  const gs = train.map((p) => growthFraction(p.change_7d));
+  const gMean = gs.reduce((s, v) => s + v, 0) / gs.length;
+  const gSd = Math.sqrt(gs.reduce((s, v) => s + (v - gMean) ** 2, 0) / gs.length) || 1;
+  const fOf = (p: SnapshotProtocol, F: number) => {
+    const f = [1, stackLogit(F), fam(p).share, fam(p).has];
+    if (useGrowth) f.push((growthFraction(p.change_7d) - gMean) / gSd);
+    return f;
+  };
   const beta = fitLogistic(train.map((p, i) => fOf(p, oof[i]!)), train.map((p) => (hasToken(p) ? 1 : 0)));
   const cohort = fitCohortOdds(train, asOf);
-  return { beta, cohort, fam };
+  return { beta, cohort, fam, gMean, gSd };
 }
 
-/** The stack's launch share for one protocol at one age: the cohort curve, recalibrated by its family record. */
+/** The stack's launch share for one protocol at one age: the cohort curve, recalibrated by its family record and its own 7-day growth. */
 export function stackShareAt(stack: OddsStack, category: string | null, ageDays: number, p: SnapshotProtocol): number {
   const F = cohortShareAt(stack.cohort, category, ageDays);
   const f = stack.fam(p);
-  return sigmoid(stack.beta[0]! + stack.beta[1]! * stackLogit(F) + stack.beta[2]! * f.share + stack.beta[3]! * f.has);
+  const gz = (growthFraction(p.change_7d) - stack.gMean) / stack.gSd;
+  return sigmoid(stack.beta[0]! + stack.beta[1]! * stackLogit(F) + stack.beta[2]! * f.share + stack.beta[3]! * f.has + (stack.beta[4] ?? 0) * gz);
 }
 
 /**
@@ -1344,7 +1360,7 @@ export function stackOdds(stack: OddsStack, p: SnapshotProtocol, asOf: string): 
  * A rung is kept when it lowers the Brier score on both tests against
  * the rung it would replace.
  */
-export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps: LadderStep[]; brier_cv: number; brier_wf: number; brier_base: number; logistic_cv: number; logistic_wf: number; cohort_cv: number; cohort_wf: number; stack_cv: number; stack_wf: number; stack_beta: number[]; placebo_cv: number; placebo_wf: number } {
+export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps: LadderStep[]; brier_cv: number; brier_wf: number; brier_base: number; logistic_cv: number; logistic_wf: number; cohort_cv: number; cohort_wf: number; stack_cv: number; stack_wf: number; stack_beta: number[]; placebo_cv: number; placebo_wf: number; auc_cv: number; auc_wf: number } {
   const dated = protocols.filter((p) => ageDaysApprox(asOf, p.listed_at) !== null);
   const ys = dated.map((p) => (hasToken(p) ? 1 : 0));
   const catsBig = bigCategories(valueFitRows(protocols));
@@ -1402,13 +1418,48 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     const s = fitOddsStack(train, asOf);
     return (p) => stackShareAt(s, p.category, ageOf(p), p);
   });
+  // The same stack without the growth term (V7): the rung the growth
+  // term must beat on both tests to earn its place.
+  const sStackNoG = score((train) => {
+    const s = fitOddsStack(train, asOf, false);
+    return (p) => stackShareAt(s, p.category, ageOf(p), p);
+  });
   const fullStack = fitOddsStack(dated, asOf);
+  // The stack's ranking quality (AUC) on the same two tests, printed
+  // beside the Brier: the Brier prices calibration, the AUC prices the
+  // ordering, and a reader comparing dashboards asks for both.
+  const aucOf = (preds: number[], yy: number[]): number => {
+    const pos = yy.filter((v) => v === 1).length;
+    const neg = yy.length - pos;
+    const sorted = preds.map((p, i) => ({ p, y: yy[i]! })).sort((a, b) => a.p - b.p);
+    let rankSum = 0;
+    for (let i = 0; i < sorted.length;) {
+      let j = i;
+      while (j + 1 < sorted.length && sorted[j + 1]!.p === sorted[i]!.p) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) if (sorted[k]!.y === 1) rankSum += avg;
+      i = j + 1;
+    }
+    return (rankSum - (pos * (pos + 1)) / 2) / (pos * neg);
+  };
+  const cvPred = new Array<number>(dated.length).fill(0);
+  for (let f = 0; f < 10; f++) {
+    const s = fitOddsStack(dated.filter((_, i) => i % 10 !== f), asOf);
+    dated.forEach((p, i) => { if (i % 10 === f) cvPred[i] = stackShareAt(s, p.category, ageOf(p), p); });
+  }
+  const wfOrder = dated.map((_, i) => i).sort((a, b) => ageOf(dated[b]!) - ageOf(dated[a]!));
+  const wfCutI = Math.floor(wfOrder.length * 0.6);
+  const sWfStack = fitOddsStack(wfOrder.slice(0, wfCutI).map((i) => dated[i]!), asOf);
+  const wfIdx = wfOrder.slice(wfCutI);
+  const auc_cv = aucOf(cvPred, ys);
+  const auc_wf = aucOf(wfIdx.map((i) => stackShareAt(sWfStack, dated[i]!.category, ageOf(dated[i]!), dated[i]!)), wfIdx.map((i) => ys[i]!));
 
   const steps: LadderStep[] = [
     { label: 'base rate of dated peers', test_a: sBase.cv, test_b: sBase.wf, acc_a: sBase.cvAcc, acc_b: sBase.wfAcc, kept: null },
     { label: '+ age, the peers\u2019 launch curve', test_a: sGlobal.cv, test_b: sGlobal.wf, acc_a: sGlobal.cvAcc, acc_b: sGlobal.wfAcc, kept: sGlobal.cv < sBase.cv && sGlobal.wf < sBase.wf },
     { label: '+ category cohorts, blended', test_a: sBlend.cv, test_b: sBlend.wf, acc_a: sBlend.cvAcc, acc_b: sBlend.wfAcc, kept: sBlend.cv < sGlobal.cv && sBlend.wf < sGlobal.wf },
-    { label: '+ family recalibration, stacked on the curve', test_a: sStack.cv, test_b: sStack.wf, acc_a: sStack.cvAcc, acc_b: sStack.wfAcc, kept: sStack.cv < sBlend.cv && sStack.wf < sBlend.wf },
+    { label: '+ family recalibration, stacked on the curve', test_a: sStackNoG.cv, test_b: sStackNoG.wf, acc_a: sStackNoG.cvAcc, acc_b: sStackNoG.wfAcc, kept: sStackNoG.cv < sBlend.cv && sStackNoG.wf < sBlend.wf },
+    { label: '+ 7-day growth, stacked on the curve', test_a: sStack.cv, test_b: sStack.wf, acc_a: sStack.cvAcc, acc_b: sStack.wfAcc, kept: sStack.cv < sStackNoG.cv && sStack.wf < sStackNoG.wf },
     { label: 'the logistic fit, as an alternative', test_a: sLogistic.cv, test_b: sLogistic.wf, acc_a: sLogistic.cvAcc, acc_b: sLogistic.wfAcc, kept: sLogistic.cv < sStack.cv && sLogistic.wf < sStack.wf },
   ];
   // The age placebo (V6): the blended cohort model refitted on a
@@ -1446,6 +1497,45 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
       label: 'control: another peer\u2019s age (placebo)',
       test_a: placeboCv,
       test_b: placeboWf,
+      acc_a: medianOf(cvAccs),
+      acc_b: medianOf(wfAccs),
+      kept: false,
+    });
+  }
+  // The growth placebo (V7): the full stack refitted on datasets whose
+  // change_7d column is permuted among the dated peers — fit and scoring
+  // both see only shuffled growth, 10 shuffles, the median. The growth
+  // rung is believed only because the real term's scores sit clear of
+  // these: the copies land back on the no-growth stack's scores.
+  {
+    const cvs: number[] = [];
+    const wfs: number[] = [];
+    const cvAccs: number[] = [];
+    const wfAccs: number[] = [];
+    const stackFit = (train: SnapshotProtocol[]) => {
+      const s = fitOddsStack(train, asOf);
+      return (p: SnapshotProtocol) => stackShareAt(s, p.category, ageOf(p), p);
+    };
+    for (let sd = 1; sd <= 10; sd++) {
+      const r = mulberry32(7000 + sd);
+      const idx = dated.map((_, i) => i);
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(r() * (i + 1));
+        const t = idx[i]!;
+        idx[i] = idx[j]!;
+        idx[j] = t;
+      }
+      const permuted = dated.map((p, i) => ({ ...p, change_7d: dated[idx[i]!]!.change_7d }));
+      const s = scoreOn(permuted, stackFit);
+      cvs.push(s.cv);
+      wfs.push(s.wf);
+      cvAccs.push(s.cvAcc);
+      wfAccs.push(s.wfAcc);
+    }
+    steps.push({
+      label: 'control: another peer\u2019s growth (placebo)',
+      test_a: medianOf(cvs),
+      test_b: medianOf(wfs),
       acc_a: medianOf(cvAccs),
       acc_b: medianOf(wfAccs),
       kept: false,
@@ -1503,7 +1593,7 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     const fit: CohortOdds = { ...realFit, byCat: shuffled.byCat };
     return (p) => cohortShareAt(fit, p.category, ageOf(p));
   }, seed + 66));
-  return { steps, brier_cv: sStack.cv, brier_wf: sStack.wf, brier_base: sBase.cv, logistic_cv: sLogistic.cv, logistic_wf: sLogistic.wf, cohort_cv: sBlend.cv, cohort_wf: sBlend.wf, stack_cv: sStack.cv, stack_wf: sStack.wf, stack_beta: fullStack.beta, placebo_cv: placeboCv, placebo_wf: placeboWf };
+  return { steps, brier_cv: sStack.cv, brier_wf: sStack.wf, brier_base: sBase.cv, logistic_cv: sLogistic.cv, logistic_wf: sLogistic.wf, cohort_cv: sBlend.cv, cohort_wf: sBlend.wf, stack_cv: sStack.cv, stack_wf: sStack.wf, stack_beta: fullStack.beta, placebo_cv: placeboCv, placebo_wf: placeboWf, auc_cv, auc_wf };
 }
 
 // ------------------------------------------------------------- the family test
@@ -2099,7 +2189,7 @@ export interface RadarData {
       within3_baseline: number;
       walk_forward: WalkForward[];
     };
-    odds: { brier_cv: number; brier_wf: number; brier_base: number; logistic_cv: number; logistic_wf: number; n_peers: number; blend: number; cohort_cv: number; cohort_wf: number; stack_beta: number[] };
+    odds: { brier_cv: number; brier_wf: number; brier_base: number; logistic_cv: number; logistic_wf: number; n_peers: number; blend: number; cohort_cv: number; cohort_wf: number; stack_beta: number[]; auc_cv: number; auc_wf: number };
     ladders: { value: LadderStep[]; odds: LadderStep[] };
     honesty: { loo: RangeHonesty; wf: RangeHonesty };
     cleaning: { raw: number; kept: number; dropped: { slug: string; resid_dex: number }[] };
@@ -2449,6 +2539,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
         cohort_cv: round(oddsLad.cohort_cv, 4),
         cohort_wf: round(oddsLad.cohort_wf, 4),
         stack_beta: oddsLad.stack_beta,
+        auc_cv: round(oddsLad.auc_cv, 3),
+        auc_wf: round(oddsLad.auc_wf, 3),
       },
       ladders: { value: ladder.steps.map(roundStep), odds: oddsLad.steps.map(roundStep) },
       honesty: {
@@ -2490,7 +2582,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
     value: shufOf(data.model.ladders.value),
     odds: shufOf(data.model.ladders.odds),
   };
-  return { board, data, fit: buildFitData(snapshot, stack.beta), shuffleTests };
+  return { board, data, fit: buildFitData(snapshot, stack), shuffleTests };
 }
 
 /** The board checked the way the sealed scorer checks it; an empty list is a clean board. */
@@ -2570,6 +2662,9 @@ export interface FitData {
   cats: string[];
   /** The stack's fitted coefficients, at full precision: the browser applies the same stack the program fitted, so the seal can match bit for bit. */
   stack_beta: number[];
+  /** The stack growth term's standardization, from the dated peers the stack was fitted on: mean and sd of winsorized 7-day growth, as fractions. */
+  stack_gm: number;
+  stack_gs: number;
   /** [TVL in dollars, market cap in dollars, category index, packed listing age (-1 when unlisted), winsorized 7-day growth as a fraction] — raw dollars, so the page takes the logarithms itself, on the program's own numbers. */
   comps: [number, number, number, number, number][];
   /** Dated peers, sorted by packed listing age: t = token record as a 0/1 string, am = the packed ages delta-encoded, two alphabet characters a peer (the first peer's pack, then each gap to the next; the packer refuses a gap of 4,096 or wider rather than corrupt the file), cs = category index per peer, one alphabet character each. */
@@ -2597,7 +2692,7 @@ export function agePack(asOf: string, listedAt: string | null): number {
   return (ay - y) * 4096 + (am - m + 16) * 64 + (ad - d) + 32;
 }
 
-export function buildFitData(snapshot: Snapshot, stackBeta: number[]): FitData {
+export function buildFitData(snapshot: Snapshot, stack: OddsStack): FitData {
   const cats: string[] = ['(none)'];
   const catIdx = (category: string | null): number => {
     if (category === null) return 0;
@@ -2642,7 +2737,7 @@ export function buildFitData(snapshot: Snapshot, stackBeta: number[]): FitData {
     am.push(FIT_ALPHABET[Math.floor(d / 64)]! + FIT_ALPHABET[d % 64]!);
     cs.push(FIT_ALPHABET[r.cat]!);
   }
-  return { cats, stack_beta: stackBeta, comps, peers: { t: t.join(''), am: am.join(''), cs: cs.join('') } };
+  return { cats, stack_beta: stack.beta, stack_gm: stack.gMean, stack_gs: stack.gSd, comps, peers: { t: t.join(''), am: am.join(''), cs: cs.join('') } };
 }
 
 /** The refit's data file, written into the dashboard beside the page. */
