@@ -319,7 +319,7 @@ const row = (x) => '<tr><td>' + esc(x.name) + '</td><td>' + compact(x.said_usd) 
 return '<div class="ev calib"><h3>The record, checked — said vs recorded, every call made blind</h3>' +
 '<div class="calibgrid"><div><h4>Closest calls</h4><table><tr><th>Token</th><th>Said</th><th>Records</th><th>Miss</th></tr>' + c.rows.slice(0, 4).map(row).join('') + '</table></div>' +
 '<div><h4>Widest calls</h4><table><tr><th>Token</th><th>Said</th><th>Records</th><th>Miss</th></tr>' + c.rows.slice(4).map(row).join('') + '</table></div></div>' +
-'<p class="coeffs">Each row was priced by a refit that never saw it — the leave-one-out audit; across all ' + c.n + ' cleaned caps the typical blind miss is ×' + c.median_factor.toFixed(2) + ', ' + bpct(c.within3) + ' within ×3. The widest are printed, not hidden.</p></div>';
+'<p class="coeffs">Each row was priced by a refit that never saw it — the leave-one-out audit; across all ' + c.n + ' cleaned caps the typical blind miss is ×' + c.median_factor.toFixed(2) + ', ' + bpct(c.within3) + ' within ×3.</p></div>';
 }
 function briefHtml() {
 const c = R.counts;
@@ -328,10 +328,10 @@ const li = (t) => '<li>✓ ' + t + '</li>';
 return '<div class="ev brief"><h3>Checked against the brief</h3><ul>' +
 li('A working radar — watchlist ' + c.watchlist_covered + ' of ' + c.watchlist + ' ranked, ' + (c.ranked - c.watchlist_covered) + ' more beyond it, ' + c.ranked + ' in all') +
 li('Ranked by implied value — conditional value × launch odds, both fitted on this snapshot') +
-li('The value fit reads traded tokens only — ' + c.fit_sample + ' cleaned caps; no name or slug is an input to either fit') +
+li('The value fit reads traded tokens only — ' + c.fit_sample + ' cleaned caps, no names in it; the odds fit reads names only as a family record') +
 li('Every data term shuffle-tested — both ladders, 40 permutations each') +
 li('A plan on every row — ' + c.ranked + ' plans of ' + Math.min(...lens) + '–' + Math.max(...lens) + ' steps, every step dated, costed and timed') +
-li('The page itself — 6 sort orders · search, category and chain filters · 3 scenario controls repricing every verdict live · a detail view per protocol · CSV and JSON export · the board refits in this browser and seals itself') +
+li('The page itself — 6 sorts · search, category, chain filters · 3 scenario controls · per-protocol detail · CSV/JSON export · in-browser refit and seal') +
 '</ul></div>';
 }
 function renderEvidence() {

@@ -1166,6 +1166,72 @@ function brierOf(preds: number[], ys: number[]): { brier: number; acc: number } 
 // ------------------------------------------------------- the family stack
 
 /**
+ * The camel stem of a name's first word: "EtherFi" -> "ether",
+ * "SUNSwap" -> "sun" (acronym boundaries split too), "mStable" ->
+ * "mstable" — a first segment under three letters falls back to the
+ * shipped key, so "mStable" never merges into "stable". A stem is
+ * evidence about a name's shape only; it merges nothing by itself.
+ */
+export function camelStem(name: string): string {
+  const n = name.replace(/\s(V2|v2|2\.0|V3|v3|3\.0)$/, '').replace(/[^A-Za-z0-9 ]/g, ' ');
+  const first = n.split(/\s+/).filter(Boolean)[0] ?? '';
+  const seg = first.replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(' ')[0] ?? '';
+  return seg.length >= 3 ? seg.toLowerCase() : familyKey(name);
+}
+
+/**
+ * The family grouping of a set of protocols (V6.1): name-keys are
+ * nodes, and two name-keys join iff they share a camel stem AND share
+ * a token symbol among their launched members. The symbol is merge
+ * evidence between two name-groups, never a grouping key by itself:
+ * grouping by symbol alone would be the label in disguise, since a
+ * symbol is only recorded for a protocol that records a token (on
+ * this snapshot symbol and token coincide exactly), and a shared
+ * symbol on its own still collides (SWAP is HyperSwap's and Team
+ * Finance's both); the camel-stem requirement is the guard against
+ * those collisions. A merge with no shared symbol is split back, even
+ * when the names look related — LayerBank and LayerZero share a stem
+ * and no symbol, and stay apart; JustLend and JustCryptos share JST,
+ * and join. A name-key with no edges stays its own family, which is
+ * the shipped behaviour; a protocol whose name-key the set never saw
+ * is its own singleton too. Protocols with no name-key at all share
+ * the empty group, as the shipped code did (three short names: 3F,
+ * M0, Re). Deterministic: the grouping is a pure function of the
+ * set's names, symbols and token records — no clock, no randomness.
+ */
+export function familyGroups(train: SnapshotProtocol[]): (p: SnapshotProtocol) => string {
+  const byName = new Map<string, { camel: string; syms: Set<string> }>();
+  for (const q of train) {
+    const nk = familyKey(q.name);
+    if (!byName.has(nk)) byName.set(nk, { camel: camelStem(q.name), syms: new Set() });
+    if (hasToken(q) && q.symbol) byName.get(nk)!.syms.add(q.symbol.toUpperCase());
+  }
+  const parent = new Map<string, string>();
+  const find = (x: string): string => {
+    let r = x;
+    while (parent.get(r) !== r) r = parent.get(r)!;
+    return r;
+  };
+  for (const nk of byName.keys()) parent.set(nk, nk);
+  const keys = [...byName.keys()];
+  for (let i = 0; i < keys.length; i++) {
+    for (let j = i + 1; j < keys.length; j++) {
+      const a = byName.get(keys[i]!)!;
+      const b = byName.get(keys[j]!)!;
+      if (a.camel !== b.camel) continue;
+      if (![...a.syms].some((s) => b.syms.has(s))) continue;
+      const ra = find(keys[i]!);
+      const rb = find(keys[j]!);
+      if (ra !== rb) parent.set(ra, rb);
+    }
+  }
+  return (p) => {
+    const nk = familyKey(p.name);
+    return parent.has(nk) ? find(nk) : nk;
+  };
+}
+
+/**
  * A name-family's launch record on a training set, leave-self-out: the
  * share of the protocol's namesakes that record a token, and whether
  * any does. A protocol with no namesake in the set falls back to the
@@ -1174,18 +1240,20 @@ function brierOf(preds: number[], ys: number[]): { brier: number; acc: number } 
  * nothing-it-knows. (V6: the family signal V4 measured on the value
  * fit and set aside is, in the odds, the single strongest covariate
  * ever measured on these peers — it belongs in the odds as a fitted
- * term, not as a discount.)
+ * term, not as a discount. V6.1: the grouping is the symbol-confirmed
+ * one of familyGroups, not the bare first word.)
  */
 export function familyStats(train: SnapshotProtocol[]): (p: SnapshotProtocol) => { share: number; has: number } {
   const base = train.reduce((s, p) => s + (hasToken(p) ? 1 : 0), 0) / train.length;
+  const groupOf = familyGroups(train);
   const groups = new Map<string, SnapshotProtocol[]>();
   for (const p of train) {
-    const k = familyKey(p.name);
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k)!.push(p);
+    const g = groupOf(p);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g)!.push(p);
   }
   return (p) => {
-    const g = (groups.get(familyKey(p.name)) ?? []).filter((q) => q.slug !== p.slug);
+    const g = (groups.get(groupOf(p)) ?? []).filter((q) => q.slug !== p.slug);
     if (g.length === 0) return { share: base, has: 0 };
     const launched = g.reduce((s, q) => s + (hasToken(q) ? 1 : 0), 0);
     return { share: launched / g.length, has: launched > 0 ? 1 : 0 };
@@ -1207,7 +1275,8 @@ function stackLogit(F: number): number {
  * ladder scores by), so the recalibration is never tuned on the
  * in-sample curve predictions; the base cohort fit is then refit on
  * the whole training set for test rows. Full-sample coefficients on
- * this snapshot: beta = [-2.049, +1.055, +3.496, +1.072].
+ * this snapshot: beta = [-2.308, +1.075, +3.926, +1.080] (V6.1,
+ * symbol-confirmed grouping; V6 was [-2.049, +1.055, +3.496, +1.072]).
  */
 export interface OddsStack {
   beta: number[];
@@ -1442,10 +1511,12 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
 /**
  * A protocol's name-family: its first distinctive word, version markers
  * and punctuation stripped. The snapshot carries no parent field, so a
- * family is only ever this — two protocols whose names open with the
- * same word. Used to flag the handful of ranked protocols whose family
- * already trades, and to test on the fit sample whether a family's
- * second product records less cap than the curve gives it.
+ * family's node is only ever this — two protocols whose names open with
+ * the same word. The nodes are joined into families by familyGroups
+ * (V6.1): a shared camel stem confirmed by a shared token symbol.
+ * Used to flag the handful of ranked protocols whose family already
+ * trades, and to test on the fit sample whether a family's second
+ * product records less cap than the curve gives it.
  */
 export function familyKey(name: string): string {
   const n = name.replace(/\s(V2|v2|2\.0|V3|v3|3\.0)$/, '').replace(/[^A-Za-z0-9 ]/g, ' ');
@@ -1464,26 +1535,28 @@ export interface FamilyInfo {
 }
 
 export function familyTest(protocols: SnapshotProtocol[], rawRows: SnapshotProtocol[]): FamilyInfo {
+  const groupOf = familyGroups(protocols);
   const counts = new Map<string, number>();
   for (const p of protocols) {
-    const k = familyKey(p.name);
-    if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
+    const g = groupOf(p);
+    if (g) counts.set(g, (counts.get(g) ?? 0) + 1);
   }
   const feats = (p: SnapshotProtocol) => [1, Math.log10(p.tvl_usd)];
   const beta = ols(rawRows.map(feats), rawRows.map((p) => Math.log10(p.mcap_usd!)));
   const resids: number[] = [];
   for (const p of rawRows) {
-    if ((counts.get(familyKey(p.name)) ?? 0) >= 2) resids.push(Math.log10(p.mcap_usd!) - dot(beta, feats(p)));
+    if ((counts.get(groupOf(p)) ?? 0) >= 2) resids.push(Math.log10(p.mcap_usd!) - dot(beta, feats(p)));
   }
   return { n_family_comps: resids.length, median_resid_dex: resids.length > 0 ? medianOf(resids) : 0, applied: false };
 }
 
-/** The launched protocols sharing a protocol's name-family: its trading siblings. */
+/** The launched protocols sharing a protocol's family: its trading siblings. */
 export function familySiblings(protocols: SnapshotProtocol[], p: SnapshotProtocol): { name: string; mcap_usd: number | null }[] {
-  const k = familyKey(p.name);
-  if (!k) return [];
+  const groupOf = familyGroups(protocols);
+  const g = groupOf(p);
+  if (!g) return [];
   return protocols
-    .filter((q) => q.slug !== p.slug && familyKey(q.name) === k && hasToken(q))
+    .filter((q) => q.slug !== p.slug && groupOf(q) === g && hasToken(q))
     .map((q) => ({ name: q.name, mcap_usd: q.mcap_usd }));
 }
 
