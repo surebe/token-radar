@@ -1266,15 +1266,25 @@ function stackLogit(F: number): number {
   return Math.log(c / (1 - c));
 }
 
+/** A protocol's drawdown from its trailing-180-day TVL peak (≤ 0), by slug; null when its history cannot say. */
+export type DdLookup = (slug: string) => number | null;
+
 /**
- * The cross-fitted odds stack: a five-parameter logistic recalibration
- * stacked on the cohort curve,
- *   Fhat(p) = sigma(beta0 + beta1*logit(F_cohort(p)) + beta2*famShare(p) + beta3*famHas(p) + beta4*growthZ(p)),
+ * The cross-fitted odds stack: a logistic recalibration stacked on the
+ * cohort curve,
+ *   Fhat(p) = sigma(beta0 + beta1*logit(F_cohort(p)) + beta2*famShare(p) + beta3*famHas(p) + beta4*growthZ(p) + beta5*ddZ(p)),
  * growthZ being the peer's own winsorized 7-day growth standardized on
  * the training peers (V7: the cohort curve and the family record are
  * both blind to a peer's current growth; stacked on top of them it is
  * worth −0.009 of walk-forward Brier, and a permuted growth column
- * gives the gain back — see the ladder's control row).
+ * gives the gain back — see the ladder's control row), and ddZ the
+ * peer's drawdown from its trailing-180-day TVL peak, standardized on
+ * the training peers that have one (V8: the medium-horizon shape the
+ * 7-day term cannot see — peers at their peak launch less, peers that
+ * faded and re-accelerate launch more; a permuted drawdown column
+ * gives its gain back too — see the ladder's second control row).
+ * A peer with no drawdown reads at the training mean (ddZ 0), the
+ * same convention the stack uses for unreported growth.
  * Cross-fitting = the stack is fitted on out-of-fold cohort
  * predictions inside the training set (the same i%10 fold rule the
  * ladder scores by), so the recalibration is never tuned on the
@@ -1290,9 +1300,17 @@ export interface OddsStack {
   /** The training set's mean and sd of winsorized 7-day growth: the stack's fifth term reads a peer's own growth against them. */
   gMean: number;
   gSd: number;
+  /** The drawdown lookup the stack was fitted with; null for a stack without the term. */
+  ddOf: DdLookup | null;
+  /** The training peers' mean and sd of dd180 over the covered values only: the stack's sixth term reads a peer's own drawdown against them. */
+  ddMean: number;
+  ddSd: number;
+  /** The beta index of the growth term, and of the drawdown term (-1 when the term is absent). */
+  gIdx: number;
+  ddIdx: number;
 }
 
-export function fitOddsStack(train: SnapshotProtocol[], asOf: string, useGrowth = true): OddsStack {
+export function fitOddsStack(train: SnapshotProtocol[], asOf: string, ddOf: DdLookup | null = null, useGrowth = true): OddsStack {
   const ageOf = (p: SnapshotProtocol) => ageDaysApprox(asOf, p.listed_at)!;
   const oof = new Array<number>(train.length).fill(0);
   for (let f = 0; f < 10; f++) {
@@ -1304,22 +1322,39 @@ export function fitOddsStack(train: SnapshotProtocol[], asOf: string, useGrowth 
   const gs = train.map((p) => growthFraction(p.change_7d));
   const gMean = gs.reduce((s, v) => s + v, 0) / gs.length;
   const gSd = Math.sqrt(gs.reduce((s, v) => s + (v - gMean) ** 2, 0) / gs.length) || 1;
+  const ddVals = ddOf ? train.map((p) => ddOf(p.slug)).filter((v): v is number => v !== null) : [];
+  const ddMean = ddVals.length ? ddVals.reduce((s, v) => s + v, 0) / ddVals.length : 0;
+  const ddSd = ddVals.length ? Math.sqrt(ddVals.reduce((s, v) => s + (v - ddMean) ** 2, 0) / ddVals.length) || 1 : 1;
+  const ddZOf = (p: SnapshotProtocol): number => {
+    if (!ddOf) return 0;
+    const v = ddOf(p.slug);
+    return v === null ? 0 : (v - ddMean) / ddSd;
+  };
   const fOf = (p: SnapshotProtocol, F: number) => {
     const f = [1, stackLogit(F), fam(p).share, fam(p).has];
     if (useGrowth) f.push((growthFraction(p.change_7d) - gMean) / gSd);
+    if (ddOf) f.push(ddZOf(p));
     return f;
   };
   const beta = fitLogistic(train.map((p, i) => fOf(p, oof[i]!)), train.map((p) => (hasToken(p) ? 1 : 0)));
   const cohort = fitCohortOdds(train, asOf);
-  return { beta, cohort, fam, gMean, gSd };
+  const gIdx = useGrowth ? 4 : -1;
+  const ddIdx = ddOf ? (useGrowth ? 5 : 4) : -1;
+  return { beta, cohort, fam, gMean, gSd, ddOf, ddMean, ddSd, gIdx, ddIdx };
 }
 
-/** The stack's launch share for one protocol at one age: the cohort curve, recalibrated by its family record and its own 7-day growth. */
+/** The stack's launch share for one protocol at one age: the cohort curve, recalibrated by its family record, its own 7-day growth and its drawdown from the 180-day peak. */
 export function stackShareAt(stack: OddsStack, category: string | null, ageDays: number, p: SnapshotProtocol): number {
   const F = cohortShareAt(stack.cohort, category, ageDays);
   const f = stack.fam(p);
   const gz = (growthFraction(p.change_7d) - stack.gMean) / stack.gSd;
-  return sigmoid(stack.beta[0]! + stack.beta[1]! * stackLogit(F) + stack.beta[2]! * f.share + stack.beta[3]! * f.has + (stack.beta[4] ?? 0) * gz);
+  let z = stack.beta[0]! + stack.beta[1]! * stackLogit(F) + stack.beta[2]! * f.share + stack.beta[3]! * f.has;
+  if (stack.gIdx >= 0) z += stack.beta[stack.gIdx]! * gz;
+  if (stack.ddIdx >= 0) {
+    const v = stack.ddOf!(p.slug);
+    z += stack.beta[stack.ddIdx]! * (v === null ? 0 : (v - stack.ddMean) / stack.ddSd);
+  }
+  return sigmoid(z);
 }
 
 /**
@@ -1360,7 +1395,7 @@ export function stackOdds(stack: OddsStack, p: SnapshotProtocol, asOf: string): 
  * A rung is kept when it lowers the Brier score on both tests against
  * the rung it would replace.
  */
-export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps: LadderStep[]; brier_cv: number; brier_wf: number; brier_base: number; logistic_cv: number; logistic_wf: number; cohort_cv: number; cohort_wf: number; stack_cv: number; stack_wf: number; stack_beta: number[]; placebo_cv: number; placebo_wf: number; auc_cv: number; auc_wf: number } {
+export function oddsLadder(protocols: SnapshotProtocol[], asOf: string, ddOf: DdLookup | null = null): { steps: LadderStep[]; brier_cv: number; brier_wf: number; brier_base: number; logistic_cv: number; logistic_wf: number; cohort_cv: number; cohort_wf: number; stack_cv: number; stack_wf: number; stack_beta: number[]; placebo_cv: number; placebo_wf: number; auc_cv: number; auc_wf: number } {
   const dated = protocols.filter((p) => ageDaysApprox(asOf, p.listed_at) !== null);
   const ys = dated.map((p) => (hasToken(p) ? 1 : 0));
   const catsBig = bigCategories(valueFitRows(protocols));
@@ -1421,10 +1456,19 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
   // The same stack without the growth term (V7): the rung the growth
   // term must beat on both tests to earn its place.
   const sStackNoG = score((train) => {
-    const s = fitOddsStack(train, asOf, false);
+    const s = fitOddsStack(train, asOf, null, false);
     return (p) => stackShareAt(s, p.category, ageOf(p), p);
   });
-  const fullStack = fitOddsStack(dated, asOf);
+  // The stack with the drawdown term (V8), when a history table is at
+  // hand: the rung the drawdown term must beat on both tests is the
+  // growth stack above, and when it earns its place it becomes the
+  // headline the board runs on.
+  const sStackDd = ddOf ? score((train) => {
+    const s = fitOddsStack(train, asOf, ddOf);
+    return (p) => stackShareAt(s, p.category, ageOf(p), p);
+  }) : null;
+  const head = sStackDd ?? sStack;
+  const fullStack = fitOddsStack(dated, asOf, ddOf);
   // The stack's ranking quality (AUC) on the same two tests, printed
   // beside the Brier: the Brier prices calibration, the AUC prices the
   // ordering, and a reader comparing dashboards asks for both.
@@ -1444,12 +1488,12 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
   };
   const cvPred = new Array<number>(dated.length).fill(0);
   for (let f = 0; f < 10; f++) {
-    const s = fitOddsStack(dated.filter((_, i) => i % 10 !== f), asOf);
+    const s = fitOddsStack(dated.filter((_, i) => i % 10 !== f), asOf, ddOf);
     dated.forEach((p, i) => { if (i % 10 === f) cvPred[i] = stackShareAt(s, p.category, ageOf(p), p); });
   }
   const wfOrder = dated.map((_, i) => i).sort((a, b) => ageOf(dated[b]!) - ageOf(dated[a]!));
   const wfCutI = Math.floor(wfOrder.length * 0.6);
-  const sWfStack = fitOddsStack(wfOrder.slice(0, wfCutI).map((i) => dated[i]!), asOf);
+  const sWfStack = fitOddsStack(wfOrder.slice(0, wfCutI).map((i) => dated[i]!), asOf, ddOf);
   const wfIdx = wfOrder.slice(wfCutI);
   const auc_cv = aucOf(cvPred, ys);
   const auc_wf = aucOf(wfIdx.map((i) => stackShareAt(sWfStack, dated[i]!.category, ageOf(dated[i]!), dated[i]!)), wfIdx.map((i) => ys[i]!));
@@ -1460,7 +1504,8 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     { label: '+ category cohorts, blended', test_a: sBlend.cv, test_b: sBlend.wf, acc_a: sBlend.cvAcc, acc_b: sBlend.wfAcc, kept: sBlend.cv < sGlobal.cv && sBlend.wf < sGlobal.wf },
     { label: '+ family recalibration, stacked on the curve', test_a: sStackNoG.cv, test_b: sStackNoG.wf, acc_a: sStackNoG.cvAcc, acc_b: sStackNoG.wfAcc, kept: sStackNoG.cv < sBlend.cv && sStackNoG.wf < sBlend.wf },
     { label: '+ 7-day growth, stacked on the curve', test_a: sStack.cv, test_b: sStack.wf, acc_a: sStack.cvAcc, acc_b: sStack.wfAcc, kept: sStack.cv < sStackNoG.cv && sStack.wf < sStackNoG.wf },
-    { label: 'the logistic fit, as an alternative', test_a: sLogistic.cv, test_b: sLogistic.wf, acc_a: sLogistic.cvAcc, acc_b: sLogistic.wfAcc, kept: sLogistic.cv < sStack.cv && sLogistic.wf < sStack.wf },
+    ...(sStackDd ? [{ label: '+ 180-day drawdown from the TVL peak, stacked on the curve', test_a: sStackDd.cv, test_b: sStackDd.wf, acc_a: sStackDd.cvAcc, acc_b: sStackDd.wfAcc, kept: sStackDd.cv < sStack.cv && sStackDd.wf < sStack.wf }] : []),
+    { label: 'the logistic fit, as an alternative', test_a: sLogistic.cv, test_b: sLogistic.wf, acc_a: sLogistic.cvAcc, acc_b: sLogistic.wfAcc, kept: sLogistic.cv < head.cv && sLogistic.wf < head.wf },
   ];
   // The age placebo (V6): the blended cohort model refitted on a
   // dataset whose listed_at column is permuted among the dated peers,
@@ -1513,7 +1558,7 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     const cvAccs: number[] = [];
     const wfAccs: number[] = [];
     const stackFit = (train: SnapshotProtocol[]) => {
-      const s = fitOddsStack(train, asOf);
+      const s = fitOddsStack(train, asOf, ddOf);
       return (p: SnapshotProtocol) => stackShareAt(s, p.category, ageOf(p), p);
     };
     for (let sd = 1; sd <= 10; sd++) {
@@ -1534,6 +1579,46 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     }
     steps.push({
       label: 'control: another peer\u2019s growth (placebo)',
+      test_a: medianOf(cvs),
+      test_b: medianOf(wfs),
+      acc_a: medianOf(cvAccs),
+      acc_b: medianOf(wfAccs),
+      kept: false,
+    });
+  }
+  // The drawdown placebo (V8): the full stack refitted with the
+  // drawdown column — values and gaps together — permuted among the
+  // dated peers, 10 shuffles, the median. The drawdown rung is
+  // believed only because the real term's scores sit clear of these:
+  // the copies land back on the growth stack's scores.
+  if (ddOf) {
+    const cvs: number[] = [];
+    const wfs: number[] = [];
+    const cvAccs: number[] = [];
+    const wfAccs: number[] = [];
+    const col = dated.map((p) => ddOf(p.slug));
+    for (let sd = 1; sd <= 10; sd++) {
+      const r = mulberry32(8000 + sd);
+      const idx = dated.map((_, i) => i);
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(r() * (i + 1));
+        const t = idx[i]!;
+        idx[i] = idx[j]!;
+        idx[j] = t;
+      }
+      const permuted = new Map(dated.map((p, i) => [p.slug, col[idx[i]!] ?? null]));
+      const permOf: DdLookup = (slug) => permuted.get(slug) ?? null;
+      const s = score((train) => {
+        const st = fitOddsStack(train, asOf, permOf);
+        return (p) => stackShareAt(st, p.category, ageOf(p), p);
+      });
+      cvs.push(s.cv);
+      wfs.push(s.wf);
+      cvAccs.push(s.cvAcc);
+      wfAccs.push(s.wfAcc);
+    }
+    steps.push({
+      label: 'control: another peer\u2019s drawdown (placebo)',
       test_a: medianOf(cvs),
       test_b: medianOf(wfs),
       acc_a: medianOf(cvAccs),
@@ -1593,7 +1678,7 @@ export function oddsLadder(protocols: SnapshotProtocol[], asOf: string): { steps
     const fit: CohortOdds = { ...realFit, byCat: shuffled.byCat };
     return (p) => cohortShareAt(fit, p.category, ageOf(p));
   }, seed + 66));
-  return { steps, brier_cv: sStack.cv, brier_wf: sStack.wf, brier_base: sBase.cv, logistic_cv: sLogistic.cv, logistic_wf: sLogistic.wf, cohort_cv: sBlend.cv, cohort_wf: sBlend.wf, stack_cv: sStack.cv, stack_wf: sStack.wf, stack_beta: fullStack.beta, placebo_cv: placeboCv, placebo_wf: placeboWf, auc_cv, auc_wf };
+  return { steps, brier_cv: head.cv, brier_wf: head.wf, brier_base: sBase.cv, logistic_cv: sLogistic.cv, logistic_wf: sLogistic.wf, cohort_cv: sBlend.cv, cohort_wf: sBlend.wf, stack_cv: head.cv, stack_wf: head.wf, stack_beta: fullStack.beta, placebo_cv: placeboCv, placebo_wf: placeboWf, auc_cv, auc_wf };
 }
 
 // ------------------------------------------------------------- the family test
@@ -2126,6 +2211,8 @@ export interface RadarRow extends BoardRow {
   /** The row's name-family record, as the stack reads it: the share of its namesakes that record a token (leave-self-out), and whether any does. Shipped so the browser applies the same stack the program fitted. */
   fam_share: number;
   fam_has: number;
+  /** The protocol's drawdown from its trailing-180-day TVL peak (≤ 0), from the frozen history table; null when its history cannot say. Shipped so the browser applies the same stack the program fitted. */
+  dd180: number | null;
   /** The conditional value's printed range, from the fit's leave-one-out residual quantiles. */
   c10: number;
   c25: number;
@@ -2285,7 +2372,7 @@ export interface ShuffleTests {
 }
 
 /** Fit the models, apply the exclusions, rank the genuine pre-token protocols, and assemble everything. */
-export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: RadarData; fit: FitData; shuffleTests: ShuffleTests } {
+export function buildRadar(snapshot: Snapshot, ddOf: DdLookup | null = null): { board: BoardRow[]; data: RadarData; fit: FitData; shuffleTests: ShuffleTests } {
   const rawRows = valueFitRows(snapshot.protocols);
   const cleaning = cleanCompSet(rawRows);
   const cats = bigCategories(cleaning.kept);
@@ -2293,13 +2380,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
   const valueFit = fitValueModel(cleaning.kept, cats, ladder.useCats, ladder.useGrowth, rawRows.length, snapshot.as_of);
   const honesty = rangeHonesty(cleaning.kept, cats, ladder.useCats, ladder.useGrowth, snapshot.as_of);
   const cohort = fitCohortOdds(snapshot.protocols, snapshot.as_of);
-  const oddsLad = oddsLadder(snapshot.protocols, snapshot.as_of);
+  const oddsLad = oddsLadder(snapshot.protocols, snapshot.as_of, ddOf);
   // The board's odds are the stack: the cohort curve recalibrated on
   // each protocol's name-family record. The stack is fitted once, on
   // all dated peers, and every row is priced through it — the board,
   // the ranks, the verdicts and the seal all recompute from it.
   const datedPeers = snapshot.protocols.filter((p) => ageDaysApprox(snapshot.as_of, p.listed_at) !== null);
-  const stack = fitOddsStack(datedPeers, snapshot.as_of);
+  const stack = fitOddsStack(datedPeers, snapshot.as_of, ddOf);
   const fam = familyTest(snapshot.protocols, rawRows);
   const changes = snapshot.protocols.map((p) => p.change_7d).filter((c): c is number => c !== null);
   const exitPct = Math.round(quantileOf(changes, 0.05) * 100) / 100;
@@ -2439,6 +2526,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; data: Radar
       odds_parts: { f_age: round(s.parts.f_age, 3), f_inf: round(s.parts.f_inf, 3), cohort_n: s.parts.cohort_n },
       fam_share: s.famShare,
       fam_has: s.famHas,
+      dd180: ddOf ? ddOf(s.p.slug) : null,
       c10: s.p1090.lo,
       c25: s.p2575.lo,
       c75: s.p2575.hi,
@@ -2665,6 +2753,9 @@ export interface FitData {
   /** The stack growth term's standardization, from the dated peers the stack was fitted on: mean and sd of winsorized 7-day growth, as fractions. */
   stack_gm: number;
   stack_gs: number;
+  /** The stack drawdown term's standardization, from the dated peers the stack was fitted on: mean and sd of dd180 over the covered peers, as fractions. */
+  stack_ddm: number;
+  stack_dds: number;
   /** [TVL in dollars, market cap in dollars, category index, packed listing age (-1 when unlisted), winsorized 7-day growth as a fraction] — raw dollars, so the page takes the logarithms itself, on the program's own numbers. */
   comps: [number, number, number, number, number][];
   /** Dated peers, sorted by packed listing age: t = token record as a 0/1 string, am = the packed ages delta-encoded, two alphabet characters a peer (the first peer's pack, then each gap to the next; the packer refuses a gap of 4,096 or wider rather than corrupt the file), cs = category index per peer, one alphabet character each. */
@@ -2737,7 +2828,7 @@ export function buildFitData(snapshot: Snapshot, stack: OddsStack): FitData {
     am.push(FIT_ALPHABET[Math.floor(d / 64)]! + FIT_ALPHABET[d % 64]!);
     cs.push(FIT_ALPHABET[r.cat]!);
   }
-  return { cats, stack_beta: stack.beta, stack_gm: stack.gMean, stack_gs: stack.gSd, comps, peers: { t: t.join(''), am: am.join(''), cs: cs.join('') } };
+  return { cats, stack_beta: stack.beta, stack_gm: stack.gMean, stack_gs: stack.gSd, stack_ddm: stack.ddMean, stack_dds: stack.ddSd, comps, peers: { t: t.join(''), am: am.join(''), cs: cs.join('') } };
 }
 
 /** The refit's data file, written into the dashboard beside the page. */

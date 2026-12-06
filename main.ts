@@ -43,11 +43,34 @@ function copyTree(from: string, to: string): void {
   }
 }
 
+/**
+ * The drawdown lookup from the frozen history table beside this
+ * program (history.json, written by gen-history.ts from the frozen
+ * DefiLlama daily series): each protocol's TVL drawdown from its
+ * trailing-180-day peak as of the snapshot, null where its history
+ * cannot say. The table is an input like the dashboard is — it is
+ * read here, never copied into the output, and it must be as of the
+ * snapshot it prices.
+ */
+function historyLookup(snapshotAsOf: string): (slug: string) => number | null {
+  let table: { as_of?: unknown; values?: unknown };
+  try {
+    table = JSON.parse(readFileSync(join(HERE, 'history.json'), 'utf8')) as { as_of?: unknown; values?: unknown };
+  } catch {
+    throw new SnapshotError('history.json is missing or unreadable beside main.ts');
+  }
+  if (table.as_of !== snapshotAsOf) throw new SnapshotError(`history.json is as of ${String(table.as_of)}, the snapshot is as of ${snapshotAsOf}`);
+  const values = table.values as Record<string, number | null> | undefined;
+  if (values === undefined || typeof values !== 'object') throw new SnapshotError('history.json carries no values table');
+  return (slug) => values[slug] ?? null;
+}
+
 /** Run the radar. Returns the process exit code. */
 function main(): number {
   try {
     const snapshot = parseSnapshot(readFileSync(snapshotPath(process.argv.slice(2)), 'utf8'));
-    const { board, data, fit, shuffleTests } = buildRadar(snapshot);
+    const ddOf = historyLookup(snapshot.as_of);
+    const { board, data, fit, shuffleTests } = buildRadar(snapshot, ddOf);
     if (data.issues.length > 0) {
       for (const issue of data.issues) console.error(`board: ${issue}`);
       return 1;
